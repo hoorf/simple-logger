@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 项目 | simple-logger（Spring Boot starter） |
-| 文档版本 | v1.0（P0 第一轮） |
+| 文档版本 | v1.1（P0 第一轮；已对齐测试工程师基线报告第 4 节缺陷 1–10） |
 | 基线提交 | `073daaf819667dfffa18ab44eb36e08830fcc08b`（分支 `hoorf/architect` 起点） |
 | 作者 | 架构师（Orca 团队 simple-logger 项目组） |
 | 读者 | java-dev（对照实施）、测试工程师（对照编写与验证）、项目负责人（评审） |
@@ -19,9 +19,10 @@
 4. **代理与注解解析**：放弃 AspectJ `@annotation` 切点（实测无法匹配接口方法上的注解），改为 `LogRecordPointcut extends StaticMethodMatcherPointcut` + `LogRecordAspect implements MethodInterceptor` + `DefaultPointcutAdvisor`。注解解析顺序：实现类最具体方法 > 当前调用方法 > 目标类所有接口的同签名方法；参数名发现改用 `DefaultParameterNameDiscoverer`，缺失时回退 `p0..pN`，任何情况下不 NPE。
 5. **自动配置补全**：当前 starter 只通过 `spring.factories` 注册了 `ParseFunctionFactory`，`LogRecordAspect`/`ParseService` 依赖使用方组件扫描（demo 因启动类在 `org.github.hoorf` 包下而“碰巧”可用；消费方在其它包时 `@LogRecord` 静默失效，已实测）。P0 必须在 `LogRecordProxyAutoConfiguration` 中注册 `ParseService` 与 advisor，并加 `@ConditionalOnMissingBean`。
 6. **上下文栈**：`LogRecordContext` 由 `InheritableThreadLocal + Stack` 改为 `ThreadLocal + ArrayDeque`；`get/put/open/close` 签名保留，空栈安全、异常路径 `finally` 释放、嵌套帧隔离、跨线程不再共享同一个可变 Map/Stack。
-7. **解析健壮性**：`ParseService` 对 null/空白模板直接原样返回；ANTLR 使用 `BailErrorStrategy` + 移除默认错误监听 + 解析后校验 EOF（实测可消除两类畸形模板的**死循环**与尾随字符**静默截断**）；语法错误、SpEL 失败、函数未注册/执行失败/返回 null 统一 **WARN + 返回原始模板**；`ParseFunctionFactory` 永远持有非 null Map（空列表/ null 列表不 NPE）。
+7. **解析健壮性**：`ParseService` 对 null/空白模板直接原样返回；**模板不含 `{` 时走快速路径原样返回**（纯文本中的 `()`、`}`、`#`、单个英文单词不再被截断或误报，修复测试报告缺陷 7 的纯文本部分）；含 `{` 的模板使用 ANTLR `BailErrorStrategy` + 移除默认错误监听 + 解析后校验 EOF（实测可消除两类畸形模板的**死循环**与尾随字符**静默截断**）；语法错误、SpEL 失败、函数未注册/执行失败/返回 null 统一 **WARN + 返回原始模板**；`ParseFunctionFactory` 永远持有非 null Map（空列表/ null 列表不 NPE）。
 8. **缓存取舍**：删除 `ParseService.cache` 死字段（当前从未读写）。不缓存渲染结果（结果依赖 EvaluationContext，按模板缓存会串值）；如后续要缓存，只缓存与上下文无关的“模板编译结果（AST）”，P1 再做。
-9. **文档/语法一致性（高风险）**：当前 `LogTemplate.g4` 被改成了双花括号 `{fn{{#x}}}`，但仓库内已提交的生成代码 `LogTemplateParser/Lexer` 仍是 `{fn({#x})}`，且 pom 无 ANTLR 生成插件——以生成代码为准。README 第 83 行与 demo `OrderController` 第 49 行的 `{searchSendInfo{{#orderInfo.id}}}` 实测解析失败并原样回退。P0 以任务定义的 `{fn({#x})}` 为规范，修正 README/demo 与 `.g4`，**不得**用当前 `.g4` 重新生成解析器。
+9. **文档/语法一致性（高风险）**：当前 `LogTemplate.g4` 被改成了双花括号 `{fn{{#x}}}`，但仓库内已提交的生成代码 `LogTemplateParser/Lexer` 仍是 `{fn({#x})}`，且 pom 无 ANTLR 生成插件——以生成代码为准。README 第 83 行与 demo `OrderController` 第 49 行的 `{searchSendInfo{{#orderInfo.id}}}` 实测解析失败并原样回退。P0 以任务定义与生成 parser 的 `{fn({#x})}` 为规范，修正 README/demo 与 `.g4`，**不得**用当前 `.g4` 重新生成解析器；**P0 不修改/不重新生成 grammar**，词法/语法层增强（缺陷 7 剩余项）放 P1，P0 用“无 `{` 快速路径 + EOF 校验 + 回退告警”兜底并明确已知限制（2.5.7）。
+10. **测试基线对齐**：已把测试工程师 `test-eng/docs/test-report.md` 第 4 节缺陷 1–10 逐条纳入 1.4 对齐表、问题清单与验收/测试矩阵；`*_knownLimitation` 用例断言的是 master 当前行为，修复后须同步改为正确期望（3.4）。
 
 ---
 
@@ -32,11 +33,12 @@
 - 本机 `mvn` 不在 PATH；实际使用 `C:\develop\apache-maven-3.9.6\bin\mvn.cmd`，JDK `1.8.0_422`，在仓库根目录执行 `mvn -q test`，构建通过（无编译失败、无测试失败）。
 - 关键依赖版本（`dependency:build-classpath` 实测）：Spring Boot `2.6.2`、Spring Framework `5.3.14`、ANTLR runtime `4.9.2`、Guava `30.1.1-jre`、AspectJ Weaver `1.9.7`。
 - 根 `pom.xml` 的 `<modules>`（第 19–21 行）只包含 `simple-logger-spring-boot-starter`，**demo 不在 reactor 中**：根目录 `mvn test` 不会编译/测试 demo。
-- 现有测试基本为占位或只打印、无断言：
+- 架构师工作区基线（`073daaf`）上的原有测试基本为占位或只打印、无断言：
   - `ParseServiceTest.java` 第 9–15 行：只构造对象，无断言；
   - `LogRecordExpressionEvaluatorTest.java` 第 11–14 行：只 `System.out.println("123")`；
   - `LogTemplateLexerTest.java` 第 15–61 行：只打印 token/visit 结果，且模板使用旧语法 `{searchOrderNo({#orderId})}`；
   - `SimpleLoggerSpringBootStarterApplicationTests.java` 第 9–12 行：`contextLoads`（依赖 starter 内自带的 `@SpringBootApplication` 类）。
+- **测试工程师已在 master 基线补齐测试**：10 个测试类、102 个用例全绿（JUnit Jupiter 5.8.2 / AssertJ 3.21.0 / Spring Boot 2.6.2，`mvn test` 连续两次一致），完整报告见 `C:/Users/hrf/orca/workspaces/simple-logger/test-eng/docs/test-report.md`。本设计已逐条对齐该报告第 4 节缺陷 1–10（见 1.4）。注意：报告中 `*_knownLimitation` 用例断言的是 **master 当前缺陷行为**，java-dev 修复后测试工程师必须同步改为期望的正确行为（见 3.4 更新清单）。
 
 ### 1.2 模块与调用链
 
@@ -62,12 +64,12 @@
 | P0-04 | Critical | `LogRecordAspect.java` L33–36 `logPointCut()` | `@Pointcut("@annotation(...)")` 在 Spring AOP 中按目标/实现方法匹配，**匹配不到标在接口方法上的 `@LogRecord`**；该 Bean 不会被代理，`@LogRecord` 静默不生效（JDK、CGLIB 均如此） | 实测 `IfaceAnnotatedImpl` 在 `proxyTargetClass=false/true` 下均未被代理、无日志 |
 | P0-05 | Critical | `config/LogRecordProxyAutoConfiguration.java` L11–18、`META-INF/spring.factories` L1–2；`aop/LogRecordAspect.java` L23–24；`parse/ParseService.java` L20 | 自动配置只注册 `ParseFunctionFactory`；`LogRecordAspect`/`ParseService` 靠 `@Component`/`@Service` 被使用方组件扫描。消费方启动类不在 `org.github.hoorf` 包下时两者都不存在，`@LogRecord` 静默失效 | 实测消费方包 `probe` 的 Boot 应用：`LogRecordAspect`/`ParseService` Bean 均为空，方法未被代理、无日志 |
 | P0-06 | Critical | `LogRecordAspect.java` L61–74 | 业务调用 `proceed()` 与成功日志 `log(success)` 在同一个 `try` 中；成功日志抛异常会被 `catch (Exception)` 当作业务失败：记录 error 模板并抛出日志异常，**吞掉业务返回值** | 实测注入抛异常的 `ParseService`：方法本应返回 `ret-999`，实际抛出 `RuntimeException("parse-service-boom")` |
-| P0-07 | High | `LogRecordAspect.java` L67–71、L76–78 | 只 `catch (Exception)`：业务抛 `Error`（如 `AssertionError`）时不会输出 error 模板；error 日志渲染若抛异常会替换原始业务异常，违反“同一实例重抛” | 代码路径确定；日志异常替换原始异常可由 P0-06 同类机制复现 |
-| P0-08 | High | `LogRecordAspect.java` L57、L62–70；`model/MethodExecuteResult.java` L5–15 | `MethodExecuteResult` 构造后从未绑定到 `EvaluationContext`；返回值未绑定；error 模板无法访问异常对象与消息 | 实测 CGLIB：success 模板 `{#result}` 输出 `result=null`；error 模板 `{#error}`/`{#errorMsg}` 输出 `null`/`null` |
+| P0-07 | High | `LogRecordAspect.java` L67–71、L76–78 | 只 `catch (Exception)`：业务抛 `Error`（如 `AssertionError`）时不会输出 error 模板；error 日志渲染若抛异常会替换原始业务异常，违反“同一实例重抛”；`method.getAnnotation` 不支持组合注解 | 代码路径确定；日志异常替换原始异常可由 P0-06 同类机制复现；对应测试报告缺陷 8 |
+| P0-08 | High | `LogRecordAspect.java` L57、L62–70；`model/MethodExecuteResult.java` L5–15 | `MethodExecuteResult` 构造后从未绑定到 `EvaluationContext`；L57 构造后在 L68 立即被覆盖（死赋值），`msg` 字段未使用；返回值未绑定；error 模板无法访问异常对象与消息 | 实测 CGLIB：success 模板 `{#result}` 输出 `result=null`；error 模板 `{#error}`/`{#errorMsg}` 输出 `null`/`null`；对应测试报告缺陷 3、8 |
 | P0-09 | High | `LogRecordAspect.java` L85 | `log()` 先调用 `LogRecordContext.get()`，再交给 `ParseService`；栈空/失衡时 `get()` 抛 `EmptyStackException`，且不在 `ParseService` 的兜底范围内 | 实测空栈 `get/put/close` 均抛 `EmptyStackException` |
 | P0-10 | High | `model/LogRecordContext.java` L10–15 | 裸 `InheritableThreadLocal` 未覆写 `childValue`，子线程继承的是**同一个 `Stack` 与同一批 `Map` 引用**；子线程 `put` 污染父线程，子线程 `close()` 会弹掉父线程的帧 | 实测：父 `open+put(outer=A)`，子线程看到 `outer=A` 且 `sameMap=true`，子线程 `put(fromChild=B)` 后父线程 map 出现 `fromChild=B` |
 | P0-11 | High | `LogRecordContext.java` L17–31（L18/L22/L30） | 空栈 `get()`/`put()`/`close()` 直接 `peek()`/`pop()` 抛 `EmptyStackException`；`close()` 后不清理 ThreadLocal；`get()` 暴露内部可变 Map | 实测空栈三个操作均抛异常 |
-| P0-12 | High | `parse/ParseService.java` L41–49（`parser.content()` L45） | 语法 `content: template+` 但解析后不校验 EOF，尾随无法解析的 token 被静默丢弃 | 实测：`订单(123)已生成`→`订单`；`订单#123已生成`→`订单`；`x={#orderNo}}`→`x=123`；均无告警 |
+| P0-12 | High | `parse/ParseService.java` L41–49（`parser.content()` L45）；`LogTemplateParser.java` L111–143 | 语法 `content: template+` 但解析后不校验 EOF，尾随无法解析的 token 被静默丢弃：普通文本中的 `()`、`}` 被吞；`ParseService` 因未报错直接返回被截断文本 | 实测：`订单(123)已生成`→`订单`；`订单#123已生成`→`订单`；`x={#orderNo}}`→`x=123`；`"100% 完成 (ok)"`→`"100% 完成 "`；`"文本}"`→`"文本"`（测试报告缺陷 7）；均无告警 |
 | P0-13 | Critical | `parse/ParseService.java` L42–49 | 使用 ANTLR 默认错误监听与默认错误恢复：错误信息直接打到 stderr；对部分畸形模板错误恢复不前进，**死循环**（CPU 空转） | 实测：`x={#orderNo + '!'}`、`x={#orderNo ?: 'a'}` 运行 >120 秒不返回（已强杀）；默认监听向 stderr 打印 `line 1:...` |
 | P0-14 | High | `parse/ParseService.java` L32–39、L42 | 无 null/空白模板守卫：`null` 触发 `CharStreams.fromString(null)` NPE，被 catch 后打 ERROR 堆栈；空串 `""` 返回 `"<EOF>"` | 实测：`getExpression(null)` 打 ERROR 堆栈并返回 `null`；`getExpression("")` 返回 `"<EOF>"` |
 | P0-15 | High | `parse/ParseFunctionFactory.java` L11、L13–16、L26–32 | 列表为 null/空时构造函数提前 return，`allFunctionMap` 保持 null；`getFunction`（L27）与 `isBeforeFunction`（L31）NPE。自动配置注入空列表是常态（无自定义函数 Bean 时） | 实测：无 `IParseFunction` Bean 的上下文正常启动并注入空列表，随后 `getFunction("x")` NPE |
@@ -76,12 +78,29 @@
 | P0-18 | Medium | `parse/ParseService.java` L24、L29、L50–87 | `Cache<String,Object> cache`（30s `expireAfterWrite`）从未读写，是死字段且误导；`spelExpressionParser` 非 static final；每次调用新建 visitor 与解析树 | 代码检查；Guava 依赖当前还被 `LogRecordContext` 的 `Maps.newHashMap()` 使用 |
 | P0-19 | Medium | `antlr/LogTemplate.g4` L6、L10–14；`antlr/LogTemplateParser.java` L227–256（L238/L242）；`antlr/LogTemplateLexer.java` L19–20；`README.md` L83；`demo/.../OrderController.java` L49 | `.g4` 被改成 `method : FO methodName FO param FC FC` 并删掉 `MO/MC`，但已提交的生成代码仍要求 `{fn({#x})}`；pom 无 ANTLR 插件，构建使用旧生成代码。README/demo 被同步改成 `{searchSendInfo{{#orderInfo.id}}}`，实测语法错误、原样回退 | 实测：`{searchSendInfo{{#orderInfo.id}}}` → 语法告警 + 原样返回；`{searchSendInfo({#orderInfo.id})}` → 正常渲染 |
 | P0-20 | Medium | `parse/ParseService.java` L81–86 | SpEL 每个表达式每次重新 parse；未定义变量返回 null 后 `StringBuilder.append((String)null)` 输出 `"null"`；属性访问 null/不存在属性抛 `SpelEvaluationException`，冒泡到外层导致**整条模板**回退；未区分“变量未定义”与“求值失败” | 实测：`{#result}`（未绑定）→`null`；`{#error.message}`（未绑定 error）→整条模板回退并打 ERROR 堆栈；`{#orderInfo.missing.deep}`→整条回退 |
-| P0-21 | Medium | `LogTemplate.g4` L9–14；`ParseService.java` L84 | 语法限制：`ID : [a-zA-Z0-9.]+` 不支持 `_`、`$`、运算符、字符串、下标；`paramName : ROOT ID` 必须以 `#` 开头；`STR` 排除 `'`、`#`、`(`、`)`、`{`、`}`；`StandardEvaluationContext` 未注册 `MapAccessor`，Map 参数 `{#m.k}` 失败；空格留在 STR，Tab/换行被 WS 丢弃 | 实测：`{ #orderNo }`、`{#orderNo }`、`{#orderNo_1}` 均回退原模板；`{#orderNo +}` 回退；`{#orderNo}` 可正常；Map `{#m.k}` 整条回退；`开始  生成\t订单\n第二行`→`开始  生成订单第二行` |
+| P0-21 | Medium | `LogTemplate.g4` L9–14；`ParseService.java` L84；`LogTemplateLexer.java` L19–20 | 语法/词法限制：`ID : [a-zA-Z0-9.]+` 先于 `STR`，单个 ASCII 单词（如 `"plain"`）被识别为 `ID` 而非纯文本，触发语法错误并打 WARN；函数实参内空格 `{fn( {#x} )}` 被识别为 `STR` 报错回退；`ID` 不支持 `_`、`$`、运算符、字符串、下标；`paramName : ROOT ID` 必须以 `#` 开头；`STR` 排除 `'`、`#`、`(`、`)`、`{`、`}`；`StandardEvaluationContext` 未注册 `MapAccessor`，Map 参数 `{#m.k}` 失败；空格留在 STR，Tab/换行被 WS 丢弃 | 实测：`{ #orderNo }`、`{#orderNo }`、`{#orderNo_1}`、`{#orderNo +}` 均回退原模板；`{#orderNo}` 正常；Map `{#m.k}` 整条回退；`"plain"` 被当 ID 报语法错误（回退原文本但每次 WARN）；`{fn( {#x} )}` 报错回退；`开始  生成\t订单\n第二行`→`开始  生成订单第二行`（测试报告缺陷 7） |
 | P0-22 | Medium | `model/LogRecordOperationSource.java` L10–22 | 构造函数接受 null annotation，`hasBefore()` 等直接解引用；无 `hasAny()` 便捷方法；空白模板用 `StringUtils.hasText` 跳过（行为正确，需保留） | 代码检查；P0-03 的 NPE 即落在此处 |
-| P0-23 | Low | `LogRecordAspect.java` L43；`annotation/LogRecord.java` L3；`LogRecordProxyAutoConfiguration.java` L4；`demo/DemoApplication.java` L4、L7；starter `pom.xml` L37–41 与 L48–52；根 `pom.xml` L19–21 | 未使用变量/导入（`clazz`、`AliasFor`、`ConditionalOnMissingBean`、`Import`）；starter pom 重复声明 `spring-boot-starter-test`；demo 不在根 reactor | 代码/配置检查 |
-| P0-24 | Low | `src/test/.../ParseServiceTest.java` L9–15、`LogRecordExpressionEvaluatorTest.java` L11–14、`LogTemplateLexerTest.java` L15–61 | 测试基线为空：无断言、无切面/上下文/代理/异常/回退用例，无法防回归 | 运行 `mvn test` 仅见打印 |
+| P0-23 | Low | `LogRecordAspect.java` L43；`annotation/LogRecord.java` L3；`LogRecordProxyAutoConfiguration.java` L4；`demo/DemoApplication.java` L4、L7；starter `pom.xml` L37–41 与 L48–52；根 `pom.xml` L19–21；`MethodExecuteResult.java` L9 | 未使用变量/导入（`clazz`、`AliasFor`、`ConditionalOnMissingBean`、`Import`）；starter pom 重复声明 `spring-boot-starter-test`；demo 不在根 reactor；`MethodExecuteResult.msg` 未使用 | 代码/配置检查（测试报告缺陷 10） |
+| P0-24 | Low | `src/test/.../ParseServiceTest.java` L9–15、`LogRecordExpressionEvaluatorTest.java` L11–14、`LogTemplateLexerTest.java` L15–61；测试工程师基线 `test-eng/docs/test-report.md` | 架构师工作区基线测试为占位/只打印；测试工程师已在 master 基线补齐 10 个测试类/102 个用例（全绿），但其中 `*_knownLimitation` 用例断言当前缺陷行为，修复后必须同步更新；当前缺少 `#result`/`#error`/`#errorMsg`、代理矩阵、自动配置消费方包、回退告警级别等新特性验收用例 | 运行 `mvn test` 仅见打印（架构师工作区）；测试报告 102 用例通过（测试工程师分支） |
 | P0-25 | Medium | `LogRecordAspect.java` L47–52、L85；`ParseService.java` L83–84 | 预留变量名 `result`/`error`/`errorMsg` 可能与方法参数名或 `LogRecordContext` key 冲突，当前无优先级定义 | 设计需明确优先级（见 2.3） |
 | P0-26 | Low | `LogRecordContext.java` L17–23；`LogRecordAspect.java` L85 | `get()` 返回内部可变 Map；`put()` 在无上下文时抛异常；无清理/移除 API | 代码检查 |
+
+### 1.4 测试报告缺陷清单对齐（`test-eng/docs/test-report.md` 第 4 节 1–10）
+
+测试工程师在 master 基线记录了 10 项缺陷（相关 `*_knownLimitation` 用例锁定当前行为）。下表给出与本设计问题编号、设计决策、验收用例的对应关系：
+
+| 测试报告缺陷 | 报告级别 | 对应本设计编号 | P0 设计决策摘要 | 关联 knownLimitation 用例（修复后需改断言） |
+|---|---|---|---|---|
+| 1. README/demo 双花括号与生成 parser 不一致，`.g4` 与生成代码不一致 | 高 | P0-19 | **P0 以已提交生成 parser 的 `{fn({#x})}` 为唯一规范**；修正 README L83、demo `OrderController` L49 回 `{searchSendInfo({#orderInfo.id})}`；把 `.g4` 恢复为 `method : FO methodName MO param MC FC` 以匹配生成代码；**P0 不重新生成解析器**；重新生成方案（ANTLR 4.9.2 + 插件/手工命令、版本锁定、双语法兼容 grammar）见 2.5.7/P1 | `ParseServiceTest.readmeDoubleBraceFunctionTemplateFallsBackToOriginalTemplate`、`LogTemplateParserTest.rejectsReadmeDoubleBraceFunctionSyntax` |
+| 2. 无自定义函数时 `ParseFunctionFactory` 内部 Map 为 null，查询 NPE | 高 | P0-15、P0-16 | 构造开始即 `new HashMap<>()`，空/null 列表得到空 Map；`getFunction` 返回 null、`isBeforeFunction` 返回 false；未注册函数统一 WARN + 返回原模板（不再静默返回实参） | `ParseFunctionFactoryTest.emptyFunctionListConstructorDoesNotThrowButLookupThrowsNullPointerException_knownLimitation`、`nullFunctionList..._knownLimitation`、`LogRecordProxyAutoConfigurationTest.createsParseFunctionFactoryBeanWithoutAnyFunctions`、`SimpleLoggerSpringBootStarterApplicationTests.starterContextHasNoCustomParseFunctionsByDefault` |
+| 3. success 模板无法引用 `#result` | 中 | P0-08 | success 阶段绑定 `#result = 方法返回值`（void/null → `null`）；before/error 不绑定（SpEL null → 文本 `null`）；异常阶段绑定 `#error`/`#errorMsg` | `LogRecordAspectTest.successTemplateCannotReferenceReturnValue_resultRendersNull_knownLimitation` |
+| 4. `LogRecordContext` 空栈抛 `EmptyStackException`；子线程共享同一 Stack 引用 | 中 | P0-10、P0-11、P0-26 | 空栈 `get()` 返回不可变空 Map、`put()` WARN 忽略、`close()` DEBUG 无操作；**P0 改为普通 `ThreadLocal`（不继承，childValue 方案不采用）**；若产品要求继承，给出 `InheritableThreadLocal.childValue` 深拷贝方案（2.5.4），但线程池/创建时机语义不一致，P1 用 `TaskDecorator` 显式传播 | `LogRecordContextTest.getOnEmptyStackThrowsEmptyStackException`、`putOnEmptyStackThrowsEmptyStackException`、`closeOnEmptyStackThrowsEmptyStackException`、`childThreadInheritsCurrentContext` |
+| 5. 空字符串模板返回 `"<EOF>"` | 中 | P0-14 | `getExpression` 入口 `if (!StringUtils.hasText(template)) return template;`：`null` 返回 `null`、`""` 返回 `""`、纯空白原样返回，不解析、不告警 | `ParseServiceTest.emptyTemplateReturnsEofMarker_knownLimitation` |
+| 6. 参数名发现可能 NPE；JDK 接口代理下注解获取可能 NPE | 中 | P0-02、P0-03、P0-04 | 切点改 `StaticMethodMatcherPointcut`；注解解析用 `AopUtils.getMostSpecificMethod` + `AnnotatedElementUtils.findMergedAnnotation` + 接口方法兜底；参数名用 `DefaultParameterNameDiscoverer`（最具体方法→当前方法），缺失回退 `p0..pN`，不 NPE；自动配置补齐 `ParseService`/advisor（修复消费方包静默失效） | 报告未列具体用例名；对应 `LogRecordAspectTest` 及新增代理/自动配置用例（3.3 R2） |
+| 7. 词法/语法对普通文本标点、单词静默截断或误报 | 中 | P0-12、P0-13、P0-21 | **P0 不修改/不重新生成 grammar**：加“无 `{` 快速路径”（模板不含 `{` 直接原样返回，修复 `"100% 完成 (ok)"`、`"文本}"`、`"plain"`、`"订单(123)"`、`"订单#123"` 的截断/误报）；含 `{` 模板加 `BailErrorStrategy` + EOF 校验，尾随非法内容统一 WARN + 回退原模板（不再截断/挂死）；函数实参内空白、花括号内空白、含 `{` 文本中的 `()`/`}`/`#` 作为 P0 已知限制，P1 grammar v2 修复 | `LogTemplateParserTest.silentlyDropsPlainTextAfterParenthesisToken_knownLimitation`、`silentlyIgnoresBareClosingBraceInPlainText_knownLimitation`、`singleWordPlainTextProducesSyntaxError_knownLimitation`、`LogTemplateLexerTest.singleWordPlainTextIsLexedAsIdentifier_knownLimitation`、`ParseServiceTest.singleWordEnglishPlainTextIsReturnedViaFallback`、`whitespaceInsideFunctionArgumentsFallsBackToOriginalTemplate` |
+| 8. `LogRecordAspect` 只 `catch (Exception)`、`MethodExecuteResult` 死赋值、注解覆盖有限 | 低 | P0-07、P0-08、P0-03 | `catch (Throwable)` 记录 error 模板后原实例重抛；删除 `MethodExecuteResult` 使用并标 `@Deprecated`；`AnnotatedElementUtils.findMergedAnnotation` 支持组合注解 | 报告未列具体用例名；新增 R1-11（Error 重抛）、R2-05/R2-15 用例 |
+| 9. `ParseService` 异常日志占位符不生效 | 低 | P0-17 | 统一改为 `log.warn("LogRecord template fallback, template=[{}], reason={}", template, e.getMessage())`，堆栈放 `DEBUG`；不再使用 `log.error("template parse error for {}", e)` 错误占位写法 | 报告未列具体用例名；新增日志捕获断言（3.3 R4） |
+| 10. 死代码与工程卫生（cache、未用 import、starter pom 重复依赖、根 pom 未含 demo） | 低 | P0-18、P0-23 | P0 删除未使用的 Guava `cache` 字段与相关 import；使用并清理 `ConditionalOnMissingBean`；清理未使用 import；starter pom 重复 `spring-boot-starter-test` 与 demo 模块纳入 reactor 建议在 P0 收尾或 P1 清理（不改 pom 的约束仅针对架构师本轮交付） | 报告未列具体用例名；静态检查/构建检查 |
 
 ---
 
@@ -185,6 +204,8 @@ finally:
 | 注解在 `private`/`final`/`static` 方法或同类自调用 | Spring AOP 本身无法拦截 | 保持不拦截；文档明确边界（非 P0 修复项）。 |
 | 注解存在但三个模板全为空白 | 仍 open 上下文、构建 EvaluationContext | 直接 `invocation.proceed()`，不 open 上下文、不产生日志、不改变异常行为。 |
 
+> 测试报告缺陷 6 补充：Spring Boot 2.x 默认 `spring.aop.proxy-target-class=true`（CGLIB）且 Maven 默认 `debug=true`，会掩盖 JDK 代理/参数名缺失问题；但 CGLIB 下接口方法注解同样不被 `@annotation` 切点匹配（P0-04），且显式配置 JDK 代理时必现 NPE（P0-02/P0-03）。因此测试矩阵必须同时覆盖 JDK/CGLIB 与接口/实现类注解四种组合（3.3 R2-01..R2-04）。
+
 #### 2.4.2 参数名缺失场景（需求 2）
 
 | 编译条件 / 调用形态 | 可发现的参数名 | P0 绑定结果 | 模板 `{#orderNo}` | 模板 `{#p0}` |
@@ -224,7 +245,7 @@ finally:
 | 空栈 `put(k,v)` | 不抛异常；记录 WARN（`LogRecordContext` 无活动上下文，写入被忽略）。 |
 | 空栈 `close()` | 不抛异常；DEBUG 级别记录（防御性，允许重复 close）。 |
 | `open()`/`close()` 多次配对 | `open` push 新 `HashMap`；`close` pop 当前帧；栈空时 `close` 无操作；栈空时 `close` 会 `ThreadLocal.remove()`，避免线程池线程长期持有。 |
-| 子线程/线程池 | 使用普通 `ThreadLocal`：子线程看不到父线程上下文，子线程 `put` 不影响父线程，子线程 `close` 不会弹父线程帧（修复 P0-10）。`@Async` 方法自己的 `@LogRecord` 会创建独立帧；如需跨线程传播，P1 通过 `TaskDecorator` 显式复制。 |
+| 子线程/线程池 | 使用普通 `ThreadLocal`（不继承、不提供 `childValue`）：子线程看不到父线程上下文，子线程 `put` 不影响父线程，子线程 `open`/`close` 不会改变父线程栈，子线程 `close` 不会弹父线程帧（修复 P0-10）。`@Async` 方法自己的 `@LogRecord` 会创建独立帧；如需跨线程传播，P1 通过 `TaskDecorator` 显式复制。若产品要求保留继承语义，见 2.5.4 的 `childValue` 深拷贝方案（P0 不采用）。 |
 | 线程池复用 | 每次拦截成功/异常均弹帧并在空栈时 `remove`；下一个任务不会看到上一个任务的残留值。 |
 | 直接调用 `LogRecordContext.get().put(...)` | 空栈返回不可变 Map，直接 put 会 `UnsupportedOperationException`；这是有意的 API 引导（应使用 `LogRecordContext.put`）。非空栈返回当前帧 Map（保持兼容，但文档建议只读）。 |
 
@@ -234,10 +255,12 @@ finally:
 |---|---|---|
 | 模板为 null | `getExpression(null, ctx)` | 原样返回 `null`；不解析、不告警、不抛异常（修复 P0-14）。 |
 | 模板为 `""` / 纯空白 | `getExpression("", ctx)` / `"   "` | 原样返回输入字符串；不解析、不告警（不再返回 `"<EOF>"`）。切面层 `hasText` 本就跳过空白模板。 |
+| **模板不含 `{`（纯文本快速路径）** | `"plain"`、`"100% 完成 (ok)"`、`"文本}"`、`"订单(123)已生成"`、`"订单#123"`、`"开始  生成\t订单\n第二行"` | **直接原样返回模板**（不进入 ANTLR）：不再出现单英文单词被当 `ID` 报语法错误、`()`/`}` 被静默丢弃、Tab/换行被 `WS` 丢弃；无 WARN、无异常。判定条件：`template.indexOf('{') < 0`（无 `{` 即无参数/函数表达式，语义等价于纯文本）。 |
 | 正常模板 | `订单号: {#orderNo} 已生成` | 正常渲染 `订单号: 123 已生成`。 |
 | 语法错误（词法/语法/未闭合/空 `{}`/带空格 `{ #x }`） | `订单号: {#orderNo`、`x={}y`、`{ #orderNo }`、`x={fn({#x})` | 捕获后 WARN（含模板与原因），**返回原始模板字符串**；不向 stderr 输出 ANTLR 错误；不抛异常；不挂死。 |
 | 畸形但曾导致死循环 | `x={#orderNo + '!'}`、`x={#orderNo ?: 'a'}` | `BailErrorStrategy` 立即抛 `ParseCancellationException` → WARN + 原样返回；耗时 < 1s（实测开启 bail 后 0–67ms）。 |
-| 尾随无法解析内容 | `订单(123)已生成`、`订单#123`、`x={#orderNo}}` | EOF 校验失败 → WARN + 原样返回完整模板（修复静默截断；不再输出 `订单`/`x=123`）。 |
+| 含 `{` 模板的尾随无法解析内容 | `x={#orderNo}}`、`100% (ok) {#x}`、`文本} {#x}`、`订单#123 {#x}` | EOF 校验失败 → WARN + 原样返回完整模板（修复静默截断；不再输出 `x=123` 或截断文本）。纯文本无 `{` 的情况走上一行快速路径，原样返回且无 WARN。 |
+| 含 `{` 模板中的普通文本标点/函数实参空白 | `"100% (ok) {#x}"`、`"文本} {#x}"`、`{fn( {#x} )}` | P0 已知限制：ANTLR 词法/语法报错（`(`/`)`/`}`/`#` 被识别为 token、函数实参内空格被识别为 `STR`）→ WARN + 返回原模板；不截断、不挂死。P1 grammar v2 支持。 |
 | SpEL 求值失败 | `{#orderInfo.missing.deep}`、`{#orderInfo.id}`（orderInfo=null）、`{#orderNo +}` | WARN（含表达式与原因）+ 返回**整条**原始模板（不保留部分渲染结果）。 |
 | SpEL 未定义变量 | `{#missing}`、`{#result}`（before 阶段） | 不告警；按 SpEL 语义 null → 渲染文本 `null`。 |
 | 函数已注册 | `{searchSendInfo({#orderInfo.id})}` | 调用 `apply`，返回结果替换整个 `{...}`；`apply` 返回 null 按失败处理（见下）。 |
@@ -247,8 +270,8 @@ finally:
 | 函数 `apply` 返回 null | `apply` 返回 null | 视为函数失败：WARN（含函数名）+ 返回整条原始模板。 |
 | 函数名为 null/空白 | 注册时 `functionName()` 返回 null/"" | 跳过注册（DEBUG 记录），不进入 Map；模板调用时按未注册处理。 |
 | 函数名重复 | 两个 Bean 同名 | 后注册者覆盖前者（保持现有 `put` 行为）+ WARN（含函数名）。 |
-| 模板字符串含空格/Tab/换行 | `"开始  生成\t订单\n第二行"` | 保持现有语法行为：空格保留（`开始  生成`），Tab/换行被 `WS` 跳过（`订单第二行`）。P0 不改语法，仅文档说明；P1 语法 v2 统一空白规则。 |
-| 模板含字面量 `#`、`(`、`)` | `订单(123)已生成`、`订单#123` | 当前语法不支持；P0 通过 EOF 校验变为“回退原模板 + WARN”（不再是截断）；P1 语法 v2 支持字面量。 |
+| 模板字符串含空格/Tab/换行 | 无 `{`：`"开始  生成\t订单\n第二行"`；含 `{`：`"开始\t{#x}"` | 无 `{` 走快速路径：原样保留所有空白；含 `{` 仍按现有语法：空格保留在 `STR`，Tab/换行被 `WS` 跳过（`"开始\t{#x}"` → `开始123`）。P0 不改语法，仅文档说明；P1 语法 v2 统一空白规则。 |
+| 模板含字面量 `#`、`(`、`)`、`}` | 无 `{`：`"订单(123)已生成"`、`"订单#123"`、`"文本}"`；含 `{`：`"x={#orderNo}}"`、`"100% (ok) {#x}"` | 无 `{` 快速路径原样返回（不截断、无 WARN）；含 `{` 时因词法 token 冲突按语法错误处理 → WARN + 回退原模板（不再是截断）；P1 语法 v2 支持纯文本字面量。 |
 | Map 参数属性访问 | `{#m.k}` | `StandardEvaluationContext` 未注册 `MapAccessor` → SpEL 失败 → 回退原模板 + WARN；P1 注册 `MapAccessor` 或语法支持下标。 |
 | 渲染缓存 | 同一模板多次调用 | P0 不缓存（见 2.5.7）；每次解析。 |
 
@@ -495,6 +518,7 @@ private String[] discoverQuietly(Method m) {
 - `log.info("{}", rendered)` 使用参数化占位，logger 名保持 `org.github.hoorf.logger.aop.LogRecordAspect`（README 样例输出第 51–52 行一致）。
 - 未绑定 `#result`/`#error` 时 `context` 不设变量：SpEL 返回 null，`visitParam` 返回 null，`StringBuilder.append((String) null)` 输出 `"null"`，与现状一致。
 - 线程安全：每次调用新建 `StandardEvaluationContext` 与 `LogRecordOperationSource`；`LogRecordAspect` 无可变实例状态（`ParameterNameDiscoverer` 为线程安全实现；`DefaultParameterNameDiscoverer` 内部各 discoverer 线程安全）。
+- 清理测试报告缺陷 8：`MethodExecuteResult` 不再参与流程（删除 `around` 中 L57 构造后 L68 立即覆盖的死赋值及未使用 `msg` 字段）；类本身保留并标 `@Deprecated` 以免破坏外部引用。注解解析使用 `AnnotatedElementUtils.findMergedAnnotation`，为组合注解留出扩展点。
 
 #### 2.5.3 参数名发现
 
@@ -550,6 +574,32 @@ public final class LogRecordContext {
 - 公共签名与 demo 用法 `LogRecordContext.put("operator", "张三")` 完全兼容；`get()` 在空栈时返回不可变空 Map，避免 `LogRecordAspect.log` 空栈异常（P0-09）。
 - `open()` 放在拦截器 `try` 之前立即进入 `try`（见 2.5.2），`finally` 必 `close`；嵌套帧天然隔离。
 - 兼容性提示：移除 `InheritableThreadLocal` 后，子线程不再自动看到父线程 put 的值（原实现是共享同一 Map 的错误行为）；见第 4 节不兼容点。
+
+**`childValue` 方案评估（响应测试报告缺陷 4）**：
+
+- **P0 决策：使用普通 `ThreadLocal`，不采用 `InheritableThreadLocal`。** 语义：上下文属于当前线程；子线程初始为空栈，`get()` 返回空 Map、`put()` WARN 忽略、`open/close` 只操作子线程自己的栈；子线程 `open/close` 对父线程栈零影响。这是唯一能保证线程池/并发场景不互相污染且行为确定的方案。
+- **备选方案（若后续明确要求“创建子线程时继承父上下文快照”）**：保留 `InheritableThreadLocal`，必须覆写 `childValue` 做**深拷贝**，不能返回父引用：
+
+  ```java
+  private static final InheritableThreadLocal<Deque<Map<String, Object>>> CONTEXT =
+          new InheritableThreadLocal<Deque<Map<String, Object>>>() {
+              @Override
+              protected Deque<Map<String, Object>> initialValue() {
+                  return new ArrayDeque<>();
+              }
+              @Override
+              protected Deque<Map<String, Object>> childValue(Deque<Map<String, Object>> parentValue) {
+                  Deque<Map<String, Object>> copy = new ArrayDeque<>();
+                  // ArrayDeque 迭代顺序为队首→队尾；逐帧复制 Map，保证子线程与父线程完全隔离
+                  for (Map<String, Object> frame : parentValue) {
+                      copy.addLast(new HashMap<>(frame));
+                  }
+                  return copy;
+              }
+          };
+  ```
+
+  该方案仍有三点局限，因此不作为 P0 默认：① 继承只发生在 `new Thread` 创建时刻，线程池线程通常早已创建，拿不到当前请求上下文；② 创建之后父线程再 `put` 的值不会同步到子线程（快照语义），与旧实现“同一 Map 实时共享”不同；③ 每创建一个子线程就复制全部栈帧，成本随帧数与 Map 大小增长。若业务需要跨线程传播，P1 用 `TaskDecorator` 在任务提交时显式捕获快照、任务结束后清理，语义更可控。
 
 #### 2.5.5 `ParseFunctionFactory`
 
@@ -613,6 +663,9 @@ public class ParseService {
         if (!StringUtils.hasText(template)) {
             return template;                       // null/""/空白原样返回，不解析、不告警
         }
+        if (template.indexOf('{') < 0) {
+            return template;                       // 无 { 即无表达式/函数：纯文本快速路径，原样返回
+        }
         try {
             return getExpression0(template, evaluationContext);
         } catch (TemplateParseException e) {
@@ -665,9 +718,10 @@ private String getExpression0(String template, EvaluationContext evaluationConte
 }
 ```
 
+- **无 `{` 快速路径（P0 新增，修复测试报告缺陷 7 的纯文本部分）**：模板不含 `{` 时不可能包含 `{#var}` 或 `{fn(...)}`，直接原样返回，完全绕过 ANTLR。收益：`"plain"`（单 ASCII 单词）不再被 `ID` 规则误判为语法错误并打 WARN；`"100% 完成 (ok)"`、`"文本}"`、`"订单(123)"`、`"订单#123"` 不再被截断；无 `{` 的纯文本中 Tab/换行不再被 `WS` 跳过。该路径与旧语法对纯文本的“应有语义”一致，且无解析开销。
 - **`BailErrorStrategy`**：首个语法错误立即抛 `ParseCancellationException`，避免默认错误恢复的死循环（P0-13 实测两类模板挂死；开启 bail 后 0–67ms 内失败）。代价是错误位置信息不如恢复模式丰富，但已足够 WARN。
 - **移除默认监听**：`removeErrorListeners()` + 自定义 `BaseErrorListener`（收集 `line:charPositionInLine msg`），避免 stderr 噪声；`CollectingErrorListener` 为 `ParseService` 内部静态类即可。
-- **EOF 校验**：`tokens.LA(1) != Token.EOF` 捕获尾随非法内容（P0-12 的 `订单(123)`、`订单#123`、`x={#orderNo}}`），统一回退原模板，不再静默截断。注意：合法模板尾部空格属于 `STR`（token 被消费），尾部换行被 `WS` 跳过，均不会误报。
+- **EOF 校验**：`tokens.LA(1) != Token.EOF` 捕获含 `{` 模板的尾随非法内容（P0-12 的 `x={#orderNo}}`、`100% (ok) {#x}`、`文本} {#x}`、`订单#123 {#x}`），统一回退原模板，不再静默截断。注意：合法模板尾部空格属于 `STR`（token 被消费），尾部换行被 `WS` 跳过，均不会误报。无 `{` 的纯文本已在入口快速路径返回，不进入此处。
 - **空串/空白**：入口 `hasText` 已拦截，不走 ANTLR（避免 `"<EOF>"` 与空输入错误）。
 
 Visitor 规则：
@@ -733,6 +787,7 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 - 模板/SpEL/函数/语法问题：`WARN`，格式 `LogRecord template fallback, template=[{}], reason={}`；堆栈放 `DEBUG`，避免用户模板写错时刷 ERROR 堆栈（P0-17）。
 - 意外内部异常（非 `TemplateParseException` 的 `Exception`）：`WARN`（或 ERROR）+ 原因；无论级别都返回原模板、不向外抛。统一用 WARN 便于“不向外抛异常并告警”的验收。
 - `ParseService` 不吞 `Error`（`StackOverflowError` 等属于严重故障；P1 可加模板长度上限）。
+- 针对测试报告缺陷 9：彻底移除 `log.error("template parse error for {}", e)` 写法（SLF4J 会把唯一 Throwable 当堆栈、消息残留字面量 `{}` 且不含模板）；统一使用上述带 `template=[{}]` 与 `reason={}` 的 WARN 模板。若 java-dev 暂时保留 ERROR 级别，最小修正是 `log.error("template parse error for template=[{}]", template, e)`，但本设计要求 WARN + DEBUG 堆栈。
 
 **`ParseService.cache` 取舍（明确结论）**：
 - 现有字段 `Cache<String, Object> cache = CacheBuilder.newBuilder().expireAfterWrite(30, TimeUnit.SECONDS).build();`（L24）**从未被读写**，属于死代码；保留会误导维护者以为有缓存，且 Guava 依赖仅为它和 `LogRecordContext.Maps.newHashMap()` 存在。
@@ -743,13 +798,26 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 
 #### 2.5.7 模板语法与 README/demo 修正
 
-- **规范语法（P0 不变）**：`{...}` 包裹表达式，`{#var}` / `{#obj.prop}` / `{#a.b.c}` 访问变量，`{fn({#x})}` 调用函数。与任务描述、仓库已提交的 `LogTemplateParser/Lexer`、现有 `LogTemplateLexerTest` 一致。
-- **必须同步修正**：
-  1. `simple-logger-spring-boot-starter/src/main/java/org/github/hoorf/logger/antlr/LogTemplate.g4` 第 6 行恢复为 `method : FO methodName MO param MC FC ;`，第 10–14 行恢复 `MO`/`MC` 与 `STR` 的原始排除集合，使 `.g4` 与已提交生成代码一致（不需要重新生成；pom 不引入 ANTLR 插件）。
-  2. `README.md` 第 83 行与 `demo/src/main/java/org/github/hoorf/controller/OrderController.java` 第 49 行改回 `{searchSendInfo({#orderInfo.id})}`（与第 90 行样例输出对应）。当前 `{searchSendInfo{{#orderInfo.id}}}` 实测无法解析，只会回退原模板。
-  3. 如果项目负责人坚持双花括号语法，则必须重新生成 Lexer/Parser 并同步修改 `LogTemplateLexerTest`、README、demo 与全部解析测试；**不能保持现状（`.g4` 与生成代码不一致）**。本设计推荐采用 `{fn({#x})}`。
-- 语法限制在 README“技术要点”中补充说明：仅支持 `#` 开头的点分标识符；不支持运算符/字符串字面量/下标；字面量 `#`、`(`、`)`、`'` 在纯文本中会触发回退（P0 安全回退，P1 语法 v2 支持）；Tab/换行会被跳过、空格保留；Map 参数暂不支持点号属性访问。
-- 不改变 `LogTemplateLexerTest` 使用的 `{searchOrderNo({#orderId})}` 语法；可保留该测试或由测试工程师升级为断言。
+**P0 语法层决策（响应测试报告缺陷 1、5、7）**：
+
+1. **规范语法**：`{...}` 包裹表达式，`{#var}` / `{#obj.prop}` / `{#a.b.c}` 访问变量，`{fn({#x})}` 调用函数。以**仓库已提交的生成代码** `LogTemplateParser/Lexer`（认 `(`/`)`，token 含 `MO/MC`）为唯一事实来源，与任务描述、`LogTemplateLexerTest` 一致。
+2. **P0 不新增 ANTLR 生成插件、不重新生成 Lexer/Parser**：当前 pom 无生成配置，生成代码是手写提交的；重新生成风险高（会改变 token 集合与既有测试/行为），且 P0 里程碑目标不包含语法扩展。P0 只做三件事：
+   - 同步 `.g4` 回生成代码语义：`LogTemplate.g4` 第 6 行恢复 `method : FO methodName MO param MC FC ;`，第 10–14 行恢复 `MO`/`MC` 与 `STR` 排除集合，**防止后续误用当前 `.g4` 重新生成**（当前 `.g4` 的 `FO...FO...FC FC` 是双花括号版本，与生成代码不一致）；
+   - `ParseService` 增加“无 `{` 快速路径” + `BailErrorStrategy` + 移除默认监听 + EOF 校验 + WARN 回退（见 2.5.6）；
+   - 修正 README 第 83 行与 demo `OrderController` 第 49 行为 `{searchSendInfo({#orderInfo.id})}`（与 README 第 90 行样例输出对应），并在 README 增补语法限制说明。
+3. **P0 已知语法限制（不修，文档声明 + 回退告警；P1 grammar v2 修复）**：
+   - 纯文本不含 `{`：快速路径原样返回，**无限制**（修复 `"plain"`、`"100% 完成 (ok)"`、`"文本}"`、`"订单(123)"`、`"订单#123"`）。
+   - 纯文本含 `{` 且文本中出现 `(`、`)`、`}`、`#`、`'`：会被词法识别为 `MO/MC/FC/ROOT` 等 token 或触发词法错误 → 语法错误 → WARN + 回退原模板（不截断）；例如 `"100% (ok) {#x}"`、`"文本} {#x}"`、`"订单#123 {#x}"`。
+   - 函数实参内空白 `{fn( {#x} )}`、花括号内空白 `{ #x }`、`{#x }`：空格被识别为 `STR` 或参数名不匹配 → 语法错误 → 回退原模板 + WARN。
+   - 标识符仅支持 `[a-zA-Z0-9.]+`（不支持 `_`、`$`、运算符、字符串字面量、下标、三元表达式）；`paramName` 必须以 `#` 开头。
+   - 含 `{` 的模板中 Tab/换行仍被 `WS` 跳过、空格保留在 `STR`；无 `{` 的纯文本保留全部空白（快速路径）。
+   - `StandardEvaluationContext` 未注册 `MapAccessor`：Map 参数 `{#m.k}` 失败 → 回退原模板 + WARN。
+4. **重新生成方案（P1 / 若负责人决定保留双花括号语法时执行）**：
+   - 方式 A（推荐）：在 starter pom 增加 `antlr4-maven-plugin`（版本锁定 `4.9.2`，与 `antlr4` runtime 一致），配置 `sourceDirectory` 指向 `src/main/antlr4/org/github/hoorf/logger/antlr`（或把现有 `.g4` 迁到标准目录）、`outputDirectory` 指向 `target/generated-sources/antlr4`、开启 `visitor`；生成包名由 `.g4` 的 `@header {package org.github.hoorf.logger.antlr;}` 控制；构建时生成或生成后提交生成代码需二选一并固定。
+   - 方式 B：离线执行 `java -jar antlr-4.9.2-complete.jar -visitor -package org.github.hoorf.logger.antlr -o <dir> LogTemplate.g4`，将生成文件覆盖回 `src/main/java/org/github/hoorf/logger/antlr/`，并提交。需在文档记录命令与版本。
+   - 若同时兼容 `{fn({#x})}` 与 `{fn{{#x}}}`：grammar 改为 `method : FO methodName (MO param MC | FO param FC) FC ;` 并保留 `MO/MC`；**不能**直接采用当前磁盘 `.g4`（只支持双花括号）；生成后必须全量跑 `LogTemplateLexerTest`/`LogTemplateParserTest`/`ParseServiceTest`/README 样例。
+   - 语法 v2 建议一并修复缺陷 7：把 `ID` 限定在表达式上下文（lexer mode 或 parser 引导）、`STR` 包含普通标点与空白、`WS` 在函数实参内跳过、支持 `_`/`$`/运算符/字符串/下标/`MapAccessor`；同步更新全部 `_knownLimitation` 断言。
+5. 不改变 `LogTemplateLexerTest` 使用的 `{searchOrderNo({#orderId})}` 语法；测试工程师可将其从打印升级为断言。
 
 ### 2.6 兼容性 / 行为变更汇总
 
@@ -760,7 +828,9 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 | 正常模板渲染 | 支持 `{#var}`、`{#obj.prop}`、`{fn({#x})}` | 不变（输出逐字符一致） | 是 |
 | 日志 logger 名与格式 | `o.g.hoorf.logger.aop.LogRecordAspect`，`log.info("{}", rendered)` | 保留 | 是 |
 | 未注册函数 | 静默返回参数值（丢弃函数名） | WARN + 返回原始模板 | README 未涉及 |
-| 字面量 `#`/`(`/`)` | 静默截断（如 `订单(123)`→`订单`） | WARN + 返回原始模板（不截断） | README 未涉及 |
+| 纯文本不含 `{`（含 `#`/`(`/`)`/`}`/单个英文单词/空白） | 截断或误报：`订单(123)`→`订单`、`文本}`→`文本`、`"plain"` 报语法错误并 WARN、Tab/换行被丢弃 | **快速路径原样返回**（不截断、无 WARN、保留全部空白） | README 未涉及 |
+| 含 `{` 模板中的字面量 `#`/`(`/`)`/`}` | 静默截断（如 `x={#x}}`→`x=123`） | EOF/语法校验 → WARN + 返回原始模板（不截断）；P1 grammar v2 支持字面量 | README 未涉及 |
+| 含 `{` 模板中函数实参空白/花括号内空白 | 语法错误 → 回退原模板 + WARN | 同左（P0 已知限制，P1 grammar v2 修复） | README 未涉及 |
 | SpEL 未定义变量 | 渲染 `"null"` | 不变 | 是 |
 | SpEL 求值失败 | ERROR 堆栈 + 整条模板回退 | WARN + 整条模板回退 | 是 |
 | 空模板 `""` | 返回 `"<EOF>"`（切面层空白模板会被跳过） | 原样返回 `""` | 是（切面层本来跳过） |
@@ -798,28 +868,32 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 - 嵌套 `@LogRecord` 内外层上下文互不可见、同 key 互不覆盖；内层返回/抛异常后外层帧完整。
 - 任意路径（成功、异常、Error、before/success/error 渲染失败）open/close 配对，调用结束后线程上下文栈深度回到调用前。
 - 空栈 `get`/`put`/`close` 不抛异常；重复 close 安全。
-- 子线程与父线程上下文互不共享；线程池复用无线程残留。
+- 子线程与父线程上下文互不共享：子线程 `get`/`put`/`open`/`close` 均不影响父线程栈与 Map；线程池复用无线程残留。
+- 若保留 `InheritableThreadLocal` 的 `childValue` 备选方案，则子线程拿到深拷贝快照，子线程 `open`/`close`/`put` 不影响父线程（P0 默认不采用，见 2.5.4）。
 
 **R4 解析与函数健壮性**
 - 无任何 `IParseFunction` Bean 或传入 null/空列表时 `ParseFunctionFactory` 不 NPE（`getFunction` 返回 null，`isBeforeFunction` 返回 false）。
-- 模板 null/空白原样返回，无异常无 `<EOF>`；语法错误、SpEL 求值失败、函数未注册/执行异常/返回 null 均 WARN + 返回整条原始模板，不向外抛异常、不向 stderr 打印、不挂死、不静默截断。
+- 模板 null/空白原样返回，无异常无 `<EOF>`；**模板不含 `{` 时原样返回**（纯文本 `"plain"`、`"100% 完成 (ok)"`、`"文本}"`、`"订单(123)"` 不被截断/误报/告警，空白原样保留）。
+- 含 `{` 模板的语法错误、SpEL 求值失败、函数未注册/执行异常/返回 null 均 WARN + 返回整条原始模板，不向外抛异常、不向 stderr 打印、不挂死、不静默截断。
+- P0 已知语法限制（含 `{` 文本中的 `()`/`}`/`#`、函数实参内空白、花括号内空白、Map 属性、运算符/下标）按 WARN + 原模板回退处理并在 README 声明。
 - 未定义变量按 SpEL 语义渲染 `null`（不告警）。
 - 移除 `ParseService.cache` 死字段；`ParseService` 无共享可变状态，可并发调用。
 
 **R5 向后兼容**
 - README 三个样例（基础属性、对象属性、自定义函数）按修正后的 `{fn({#x})}` 语法渲染出与 README 第 52、72、90 行一致的输出；demo `fireMultiOne` 嵌套示例行为符合预期。
 - `@LogRecord` 属性名、模板基本语法、`LogRecordContext.put` 用法、logger 名与日志格式不变。
-- 现有 `LogTemplateLexerTest` 仍可运行（或升级为断言）。
+- 现有 `LogTemplateLexerTest` 仍可运行（或升级为断言）；测试报告中的 `*_knownLimitation` 用例在修复对应缺陷后必须同步改为正确期望（见 3.4）。
 
 ### 3.2 测试基础设施建议（给测试工程师）
 
 - 框架：JUnit 5 + AssertJ（`spring-boot-starter-test` 已包含）；建议测试类：
   - `LogRecordContextTest`（纯单元）
   - `ParseFunctionFactoryTest`（纯单元）
-  - `ParseServiceTest`（重写现有占位）
+  - `ParseServiceTest`（在测试工程师基线 28 用例基础上扩展；架构师工作区原占位测试由基线覆盖）
   - `LogRecordAspectTest`（单元 + Spring AOP 集成：JDK / CGLIB）
-  - `LogRecordAutoConfigurationTest`（Boot 上下文/`ApplicationContextRunner`）
+  - `LogRecordProxyAutoConfigurationTest` / `LogRecordAutoConfigurationTest`（Boot 上下文/`ApplicationContextRunner`；测试类放在 `org.github.hoorf` 之外包）
   - `LogRecordCompatibilityTest`（README 样例与 demo 行为）
+- 基线衔接：测试工程师已有 10 个测试类/102 用例（`test-eng/docs/test-report.md`），新增 P0 用例应优先复用其测试夹具（`SearchNoFunction`、`ListAppender`、`ReflectionTestUtils` 清理 ThreadLocal）。报告第 4 节的 `*_knownLimitation` 用例断言 master 缺陷行为，java-dev 修复后按 3.4 逐条更新断言，不要保留“错误行为锁定”。
 - 日志断言：使用 Logback `ListAppender<ILoggingEvent>` 挂到 logger `org.github.hoorf.logger.aop.LogRecordAspect`（断言渲染后的日志内容）与 `org.github.hoorf.logger.parse.ParseService`（断言 WARN 回退）；测试结束 detach，避免互相污染。也可用 Boot 的 `OutputCaptureExtension`，但 ListAppender 更稳定。
 - 代理测试：用 `AnnotationConfigApplicationContext` 注册配置类，分别 `@EnableAspectJAutoProxy(proxyTargetClass = false)` 与 `true`；配置类中注册 `ParseFunctionFactory`、`ParseService`、`DefaultPointcutAdvisor(new LogRecordPointcut(), new LogRecordAspect(parseService))` 以及测试 Bean。断言代理类型（`Proxy.isProxyClass` / CGLIB `$$`）和日志输出。
 - 自动配置测试：测试类放在**非 `org.github.hoorf` 包**（如 `com.example.logger.consumer`），使用 `ApplicationContextRunner` 或 `SpringApplication`（`WebApplicationType.NONE`）加载 `LogRecordProxyAutoConfiguration`，断言 `LogRecordAspect` 相关 Advisor/`ParseService` 存在且方法被拦截；避免被 starter 内 `SimpleLoggerSpringBootStarterApplication` 的组件扫描干扰。
@@ -899,6 +973,7 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 | R3-11 | integration | 线程池（单线程）连续执行两次 `@LogRecord` 调用，第一次 put `k=v`，第二次模板 `{#k}` | 第二次日志 `null`（无线程残留） |
 | R3-12 | integration | 异常路径（before 成功、业务抛异常、error 模板渲染失败） | 调用后上下文栈深度 0 |
 | R3-13 | unit | 空栈 `get().put("x","y")` | 抛 `UnsupportedOperationException`（空 Map 不可变；文档约定） |
+| R3-14 | unit | 主线程 `open(); put("a","1")`；子线程 `open(); put("b","2"); close(); close()`（多 close） | 子线程不抛异常；主线程帧仍为 `{a=1}`，栈深度 1；再主线程 `close()` 后深度 0（验证子线程 open/close 不影响父线程栈） |
 
 #### R4 解析与函数健壮性
 
@@ -912,14 +987,14 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 | R4-06 | unit | 注册返回 null 的函数；模板 `x={nilFn({#a})}` | 回退原模板 + WARN |
 | R4-07 | unit | 列表含 null 元素、空白 functionName、重复 functionName | null/空白跳过；重复后者覆盖 + WARN；不抛异常 |
 | R4-08 | unit | `getExpression(null, ctx)` | 返回 null；无 WARN/ERROR；不抛异常 |
-| R4-09 | unit | `getExpression("", ctx)`、`getExpression("   ", ctx)` | 分别返回 `""`、`"   "`；不返回 `<EOF>`；无告警 |
+| R4-09 | unit | `getExpression("", ctx)`、`getExpression("   ", ctx)` | 分别返回 `""`、`"   "`；不返回 `<EOF>`；无告警（修复测试报告缺陷 5） |
 | R4-10 | unit | 语法错误：`"订单号: {#orderNo"`、`"x={}y"`、`"x={ #orderNo }"`、`"x={#orderNo }"`、`"x={fn({#a})"` | 均返回原模板 + WARN；不抛异常；无 stderr 输出 |
 | R4-11 | unit | 死循环回归：`"x={#orderNo + '!'}"`、`"x={#orderNo ?: 'a'}"`，`assertTimeoutPreemptively(2s)` | 2 秒内返回原模板 + WARN |
-| R4-12 | unit | 尾随内容：`"订单(123)已生成"`、`"订单#123已生成"`、`"x={#orderNo}}"` | 返回原模板（不截断为 `订单`/`x=123`）+ WARN |
+| R4-12 | unit | 含 `{` 模板尾随内容：`"x={#orderNo}}"`、`"100% (ok) {#x}"`、`"文本} {#x}"`、`"订单#123 {#x}"` | 返回原模板（不截断为 `x=123`）+ WARN（修复测试报告缺陷 7 的含 `{` 场景） |
 | R4-13 | unit | SpEL 失败：`{#orderInfo.missing.deep}`、`orderInfo=null` 时 `{#orderInfo.id}`、`{#a +}` | 返回原模板 + WARN；不抛异常 |
 | R4-14 | unit | 未定义变量：`{#missing}` | 返回 `null`（字符串 `"null"`）；无 WARN |
 | R4-15 | unit | 混合模板 `"ok={#orderNo}, bad={#orderInfo.missing.deep}"` | 整条回退原模板 + WARN（不返回半截 `ok=123, bad=`） |
-| R4-16 | unit | `"开始  生成\t订单\n第二行"` | `"开始  生成订单第二行"`（空格保留，Tab/换行跳过；与现状一致） |
+| R4-16 | unit | 无 `{`：`"开始  生成\t订单\n第二行"`；含 `{`：`"开始\t{#x}"`（`x=1`） | 无 `{` 走快速路径原样返回（保留 Tab/换行）；含 `{` 仍 `"开始1"`（Tab 被 `WS` 跳过；P0 已知限制，P1 语法 v2 统一） |
 | R4-17 | unit | 并发 16 线程各自不同 ctx 调用 `getExpression("v={#x}", ctx)` | 每线程返回自身 `x`；无串值、无异常 |
 | R4-18 | unit | 反射检查 `ParseService` 不再有 `cache` 字段 | 字段不存在（或至少无未使用 Guava cache 字段） |
 | R4-19 | unit | README 基础模板 `订单号: {#orderNo} 已生成`，`orderNo="123"` | `订单号: 123 已生成` |
@@ -927,6 +1002,15 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 | R4-21 | unit | Map 参数 `m={k:v}`，模板 `x={#m.k}` | 回退原模板 + WARN（P0 已知限制；P1 支持） |
 | R4-22 | unit | 模板 `x={ #orderNo }`（花括号内含空格） | 回退原模板 + WARN（语法不支持空格；文档说明） |
 | R4-23 | unit | `getExpression` 传入 null `EvaluationContext` 且模板含 `{#a}` | 回退原模板 + WARN；不抛异常（防御） |
+| R4-24 | unit | 纯文本无 `{`：`"plain"`（单 ASCII 单词） | 快速路径返回 `"plain"`；无 WARN（修复测试报告缺陷 7 单单词误报） |
+| R4-25 | unit | 纯文本无 `{`：`"100% 完成 (ok)"` | 返回 `"100% 完成 (ok)"`（不截断 `(ok)`；修复缺陷 7） |
+| R4-26 | unit | 纯文本无 `{`：`"文本}"`、`"订单(123)已生成"`、`"订单#123已生成"` | 原样返回（不截断；修复缺陷 7） |
+| R4-27 | unit | 函数实参内空白：`"{fn( {#x} )}"`（`x=1`，`fn` 已注册） | P0 已知限制：语法错误 → 回退原模板 + WARN；不挂死、不截断；P1 grammar v2 修复（修复后为 `F[1]`） |
+| R4-28 | unit | 含 `{` 文本带括号：`"100% (ok) {#x}"`（`x=1`） | P0 已知限制：回退原模板 + WARN（不输出截断文本）；P1 修复后为 `"100% (ok) 1"` |
+| R4-29 | unit | 含 `{` 文本带 `}`：`"文本} {#x}"`（`x=1`） | P0 已知限制：回退原模板 + WARN；P1 修复后为 `"文本} 1"` |
+| R4-30 | unit | 含 `{` 文本带 `#`：`"订单#123 {#x}"`（`x=1`） | P0 已知限制：回退原模板 + WARN；P1 修复后为 `"订单#123 1"` |
+| R4-31 | unit | 含 `{` 模板 Tab/换行：`"开始\t{#x}"`（`x=1`） | `"开始1"`（P0 已知限制；无 `{` 纯文本不受影响） |
+| R4-32 | unit | 单字符 `"{"`、`"a{b"` | 含 `{` 走解析 → 语法错误 → 回退原模板 + WARN；不抛异常 |
 
 #### R5 向后兼容与样例
 
@@ -941,6 +1025,23 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 | R5-07 | unit | 运行现有 `LogTemplateLexerTest`（旧语法 `{searchOrderNo({#orderId})}`） | 通过（或升级为断言后通过） |
 | R5-08 | integration | 捕获 `LogRecordAspect` logger 名与消息格式 | logger 名 `org.github.hoorf.logger.aop.LogRecordAspect`；消息为渲染后文本（`log.info("{}", rendered)` 格式） |
 
+### 3.4 测试基线 `*_knownLimitation` 用例更新清单（对应 `test-eng/docs/test-report.md` 第 4 节）
+
+> 测试工程师报告第 4 节共 10 项缺陷；下列 `*_knownLimitation` 用例当前锁定 master 缺陷行为，java-dev 按本设计修复后，测试工程师需逐条改为正确期望。未列出的既有 102 用例中正常行为用例应保持通过（除文档明确的行为变更项，见 4.3）。
+
+| 测试报告缺陷 | knownLimitation 用例（测试报告列出） | 修复后应改为的期望 |
+|---|---|---|
+| 1 双花括号语法 | `ParseServiceTest.readmeDoubleBraceFunctionTemplateFallsBackToOriginalTemplate`、`LogTemplateParserTest.rejectsReadmeDoubleBraceFunctionSyntax` | 保留“双花括号不支持”的语法断言（P0 规范为 `{fn({#x})}`）；另增 README/demo 修正后 `{searchSendInfo({#orderInfo.id})}` 成功渲染用例；README/demo 文本同步修正 |
+| 2 空函数工厂 NPE | `ParseFunctionFactoryTest.emptyFunctionListConstructorDoesNotThrowButLookupThrowsNullPointerException_knownLimitation`、`nullFunctionList..._knownLimitation`、`LogRecordProxyAutoConfigurationTest.createsParseFunctionFactoryBeanWithoutAnyFunctions`、`SimpleLoggerSpringBootStarterApplicationTests.starterContextHasNoCustomParseFunctionsByDefault` | 构造不抛异常且 `getFunction("x")==null`、`isBeforeFunction("x")==false`；空工厂下函数模板回退原模板 + WARN（不再 ERROR NPE 堆栈） |
+| 3 `#result` 为 null | `LogRecordAspectTest.successTemplateCannotReferenceReturnValue_resultRendersNull_knownLimitation` | success 模板 `{#result}` 渲染方法返回值；error 模板 `{#error}`/`{#errorMsg}` 同理（新增用例） |
+| 4 上下文空栈/子线程共享 | `LogRecordContextTest.getOnEmptyStackThrowsEmptyStackException`、`putOnEmptyStackThrowsEmptyStackException`、`closeOnEmptyStackThrowsEmptyStackException`、`childThreadInheritsCurrentContext` | 空栈 `get()` 返回空 Map、`put()` 不抛异常并 WARN 忽略、`close()` 不抛异常；子线程 `get()` 为空、父线程 map 不被子线程修改、子线程 `open/close` 不影响父线程栈（原 `childThreadInheritsCurrentContext` 改为“子线程不继承”或按备选 `childValue` 深拷贝断言） |
+| 5 空串 `<EOF>` | `ParseServiceTest.emptyTemplateReturnsEofMarker_knownLimitation` | `getExpression("", ctx)` 返回 `""`；`getExpression(null, ctx)` 返回 `null`；无告警/异常 |
+| 6 参数名/注解 NPE | 报告未列具体用例名（`LogRecordAspectTest` 现有 12 用例为基础） | 新增 JDK/CGLIB × 接口/实现类注解矩阵（R2-01..R2-10）；参数名缺失回退 `p0..pN` 不 NPE；接口注解可被代理 |
+| 7 词法/语法截断误报 | `LogTemplateParserTest.silentlyDropsPlainTextAfterParenthesisToken_knownLimitation`、`silentlyIgnoresBareClosingBraceInPlainText_knownLimitation`、`singleWordPlainTextProducesSyntaxError_knownLimitation`、`LogTemplateLexerTest.singleWordPlainTextIsLexedAsIdentifier_knownLimitation`、`ParseServiceTest.singleWordEnglishPlainTextIsReturnedViaFallback`、`whitespaceInsideFunctionArgumentsFallsBackToOriginalTemplate` | 纯文本无 `{`：`"100% 完成 (ok)"`、`"文本}"`、`"plain"`、`"订单(123)"` 走快速路径原样返回且无 WARN；含 `{` 的尾随/括号/`}`/`#` 回退原模板 + WARN（不截断）；`{fn( {#x} )}` 仍回退（P0 已知限制，P1 修复）；词法层测试若断言 token 序列，按 P0 不改 grammar 保持，但需补充 `ParseService` 快速路径用例（R4-24..R4-32） |
+| 8 catch 范围/死赋值/组合注解 | 报告未列具体用例名 | 新增 Error 原样重抛 + error 模板输出用例（R1-11）；`MethodExecuteResult` 不再参与流程（反射/静态检查可选）；组合注解（P1）不阻塞 P0 |
+| 9 日志占位符 | 报告未列具体用例名 | 用 `ListAppender` 断言模板回退日志包含 `template=[...]` 与 `reason=...`，不再出现字面量 `template parse error for {}` |
+| 10 工程卫生 | 报告未列具体用例名 | 反射断言 `ParseService` 无 `cache` 字段；静态检查/编译确认无未使用 import；starter pom 去重与 demo 入 reactor 按 P0 收尾/P1 执行 |
+
 ---
 
 ## 4. 风险、边界情况与不兼容点
@@ -949,12 +1050,13 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 
 1. **畸形模板死循环（P0-13）**：`{#orderNo + '!'}`、`{#orderNo ?: 'a'}` 实测可无限占用 CPU。P0 必须使用 `BailErrorStrategy`（或等价的自定义 ErrorStrategy 保证 token 前进），并用 `assertTimeoutPreemptively` 建回归用例。这是本次发现的最高风险缺陷。
 2. **语法/生成代码不一致（P0-19）**：`.g4` 与已提交的 `LogTemplateParser/Lexer` 不一致，README/demo 已按错误语法修改。若 java-dev 误用当前 `.g4` 重新生成解析器，会导致 `{fn({#x})}` 全面失效。P0 必须先同步 `.g4` 回生成代码语义并修正 README/demo；任何“重新生成”都要单独评审。
-3. **静默截断（P0-12）**：`订单(123)已生成` 实测输出 `订单`，日志数据丢失且无告警。EOF 校验修复后行为变为“原模板回退 + WARN”，属于行为变化但更安全。
+3. **静默截断（P0-12）**：`订单(123)已生成` 实测输出 `订单`，`"100% 完成 (ok)"` 实测输出 `"100% 完成 "`，`"文本}"` 实测输出 `"文本"`，日志数据丢失且无告警。P0 修复：不含 `{` 的纯文本走快速路径原样返回；含 `{` 模板通过 EOF 校验转为“原模板回退 + WARN”；行为变化但更安全。
 4. **JDK 代理路径全面不可用（P0-02/P0-03/P0-04）**：当前 JDK 代理下接口方法无 LVT → NPE；实现类注解在 JDK 代理下取不到；接口方法注解完全不匹配。P0 必须同时修切点、注解解析、参数名发现三处，缺一不可。
 5. **Starter 在真实消费方静默失效（P0-05）**：只有 demo 因包名碰巧可用。P0 必须把 `ParseService`、advisor 纳入自动配置并加条件退让；测试必须放在 `org.github.hoorf` 之外的包验证。
 6. **日志异常掩盖业务结果/异常（P0-06/P0-07）**：必须将业务 `proceed()` 与日志渲染隔离，`catch (Throwable)` 后原样重抛；`safeLog` 内吞掉所有渲染异常。
 7. **`InheritableThreadLocal` 跨线程共享（P0-10）**：实测子线程可直接改写父线程上下文并弹父帧。改为普通 `ThreadLocal`；这是有意的行为变化，需在 README/发布说明标注。
 8. **空函数工厂 NPE（P0-15）**：自动配置在无自定义函数时必然触发；必须保证 `allFunctionMap` 非 null。
+9. **测试基线 `*_knownLimitation` 断言与修复后的行为相反（P0-24）**：测试工程师已提交 102 用例基线，其中 10 余条锁定当前缺陷。java-dev 修复后若不同步更新这些断言，CI 会“正确地变红”；合并顺序应由协调者安排（先合并实现分支或同步改断言），见 3.4。
 
 ### 4.2 边界情况（P0 明确不支持/按约定处理）
 
@@ -962,13 +1064,13 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 - **JDK 代理 + 实现类注解 + 接口无 `-parameters`**：参数名取实现类调试信息/LVT；若实现类也无调试信息，则只能 `p0..pN`。
 - **泛型/桥接方法**：接口方法按“名称 + 参数类型数组”匹配；擦除/泛型导致类型不匹配时可能找不到接口方法注解（实现类方法注解仍正常）。P1 改进为签名兼容匹配。
 - **重载接口方法**：按精确参数类型匹配；无法区分同名同参数类型（Java 本身不允许）以外的情况。
-- **模板语法限制**：`ID` 仅 `[a-zA-Z0-9.]+`；不支持 `_`/`$`、运算符、字符串字面量、下标、三元表达式；`paramName` 必须以 `#` 开头；`{ #x }` 花括号内空格不支持；字面量 `#`/`(`/`)`/`'` 在纯文本中不支持（P0 回退原模板，P1 语法 v2）。Map 参数 `{#m.k}` 不支持（P1 注册 `MapAccessor`）。
-- **空白处理**：空格保留在 `STR`，Tab/换行被 `WS` 跳过；纯空白模板在切面层被 `hasText` 跳过，直接调用 `ParseService` 原样返回。
+- **模板语法限制**：不含 `{` 的纯文本无限制（快速路径原样返回）；含 `{` 的模板中，`ID` 仅 `[a-zA-Z0-9.]+`（不支持 `_`/`$`、运算符、字符串字面量、下标、三元表达式）；`paramName` 必须以 `#` 开头；`{ #x }`、`{#x }` 花括号内空格不支持；含 `{` 文本中的 `#`/`(`/`)`/`}`/`'` 及函数实参内空白（`{fn( {#x} )}`）触发语法错误 → WARN + 回退原模板（P0 已知限制，P1 语法 v2）；Map 参数 `{#m.k}` 不支持（P1 注册 `MapAccessor`）。
+- **空白处理**：无 `{` 的纯文本走快速路径，保留所有空格/Tab/换行；含 `{` 的模板中空格保留在 `STR`，Tab/换行被 `WS` 跳过；纯空白模板在切面层被 `hasText` 跳过，直接调用 `ParseService` 原样返回。
 - **超长/深度嵌套模板**：可能触发 ANTLR 递归过深 `StackOverflowError`（`Error`，不被 `getExpression` 的 `Exception` 捕获）；P1 增加模板长度上限/迭代式解析。P0 文档标注。
 - **`#errorMsg` 空消息**：回退类简单名（匿名类回退全限定名）；若调用方期望严格 `getMessage()`（可能为 null），需在评审确认（见第 6 节）。
 - **保留变量名冲突**：参数/context 名为 `result`/`error`/`errorMsg` 时按优先级覆盖；`before`/`error` 阶段参数名 `result` 仍可访问（无阶段变量），`success` 阶段被返回值覆盖。属于潜在不兼容点（此前无这些变量）。
 - **未注册函数行为变化**：此前静默输出参数值（丢弃函数名），P0 改为整条原模板回退 + WARN；若既有用户依赖旧行为需评审确认（README 未涉及）。
-- **字面量 `(`/`#` 行为变化**：此前截断，P0 原模板回退 + WARN；输出由“截断文本”变为“完整原模板”，属行为变化。
+- **字面量 `(`/`#`/`}` 行为变化**：不含 `{` 的纯文本由“截断/误报”变为“原样返回且无 WARN”（更正确）；含 `{` 的模板由“截断”变为“原模板回退 + WARN”，属行为变化。
 - **`LogRecordContext.get()` 空栈返回不可变空 Map**：若外部代码在无上下文时调用 `get().put(...)` 会得到 `UnsupportedOperationException`；官方 API 为 `put`，README 未暴露 `get`。
 - **`LogRecordContext.put` 空栈**：此前抛 `EmptyStackException`，P0 WARN + 忽略；调用方不会再因未拦截方法内 put 而崩溃，但值不会生效。
 - **异步/线程池**：不再隐式继承上下文；`@Async` 方法内部 `put` 仅其自身 `@LogRecord` 帧可见；需要跨线程传播时 P1 提供 `TaskDecorator`/显式 API。
@@ -982,7 +1084,7 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 | 序号 | 变更 | 影响 | 建议 |
 |---|---|---|---|
 | 1 | 未注册函数：返回参数值 → 原模板回退 + WARN | 依赖静默降级的模板输出改变 | 确认；README 未示例未注册函数 |
-| 2 | 字面量 `#`/`(`/`)`：截断 → 原模板回退 + WARN | 含括号的日志文本由截断变为原模板 | 确认；P1 语法 v2 真正支持字面量 |
+| 2 | 纯文本无 `{`：截断/误报 → 原样返回（含 `#`/`(`/`)`/`}`/单单词/空白）；含 `{` 模板：截断 → 原模板回退 + WARN | 纯文本日志恢复完整；含 `{` 的日志文本由截断变为原模板 | 确认；P1 语法 v2 真正支持含 `{` 文本中的字面量 |
 | 3 | `InheritableThreadLocal` → `ThreadLocal` | 子线程不再继承父上下文 | 确认；P1 提供显式传播 |
 | 4 | `LogRecordAspect` 不再是 `@Aspect/@Component`，无 `around(ProceedingJoinPoint)` | 直接引用/扫描该类的用户需改用自动配置 Bean | README 未暴露；保留类名/logger 名 |
 | 5 | `LogRecordContext.get()` 空栈返回不可变空 Map；`put` 空栈 WARN 忽略 | 原抛异常行为改变 | 确认（更安全） |
@@ -994,7 +1096,7 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 
 ## 5. P1 后续建议（3–5 条）
 
-1. **模板语法 v2 + 解析器生成工程化**：修复 `STR` 排除集合（支持纯文本 `#`、`(`、`)`、`'`、保留空格/换行）、支持 `_`/`$`、SpEL 运算符/字符串/下标（如 `{#a ?: '未知'}`、`{#list[0]}`）、`MapAccessor`；引入 `antlr4-maven-plugin` 使 `.g4` 与生成代码单一来源；补齐语法单测。
+1. **模板语法 v2 + 解析器生成工程化**：修复测试报告缺陷 7 剩余项——让 `ID` 仅在表达式上下文生效、`STR` 包含普通标点（`()`、`}`、`#`、`'`）与空白、函数实参内跳过 `WS`；支持 `_`/`$`、SpEL 运算符/字符串/下标（如 `{#a ?: '未知'}`、`{#list[0]}`）、`MapAccessor`；引入 `antlr4-maven-plugin`（锁定 4.9.2）使 `.g4` 与生成代码单一来源；补齐语法单测并移除对应 P0 已知限制。
 2. **编译模板缓存与表达式缓存**：把模板编译为上下文无关的节点 AST（字面量/参数/函数节点），用有界缓存（模板字符串 → AST，`maximumSize`、无短 TTL）替代每次 ANTLR 解析；SpEL `Expression` 按表达式文本缓存；评估是否移除 Guava 依赖（`LogRecordContext` 改 `HashMap`）。
 3. **异步上下文传播与可配置输出**：提供 `TaskDecorator`/显式上下文快照传播以支持 `@Async`/线程池；提供 `LogRecordLogger` SPI 或配置项（logger 名、级别、是否输出到 MDC/消息队列），并落实 `IParseFunction.executeBefore()`（`isBeforeFunction` 当前未使用）语义。
 4. **模板校验与严格模式**：启动时扫描 `@LogRecord` 模板做预解析/告警（fail-fast 可选）；提供配置开关控制“未定义变量渲染 `null`” vs “回退原模板 + WARN”；为模板回退/渲染耗时增加 Micrometer 指标。
@@ -1006,7 +1108,7 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 
 1. **README/demo 双花括号语法**：本设计按任务描述与已提交生成代码采用 `{fn({#x})}`，并修正 README 第 83 行、demo `OrderController` 第 49 行。若产品要求保留 `{{...}}`，需要重新生成 ANTLR 解析器并同步全部测试/文档，请确认选择。
 2. **未注册函数回退策略**：由“静默返回参数值”改为“WARN + 返回整条原始模板”，是否接受该行为变更。
-3. **字面量 `#`/`(`/`)` 的 P0 行为**：接受“回退原模板 + WARN”（不截断），还是 P0 就扩展语法支持字面量（需改 `.g4` 并重新生成，范围更大）。
+3. **字面量 `#`/`(`/`)`/`}` 的 P0 行为**：无 `{` 的纯文本已通过快速路径原样返回；含 `{` 的模板中这些字符与函数实参内空白按“回退原模板 + WARN”处理。是否接受该已知限制（P1 grammar v2 修复），还是 P0 就改 `.g4` 并重新生成解析器（范围更大）。
 4. **`#errorMsg` 空消息回退**：`getMessage()==null` 时渲染异常类简单名（如 `NullPointerException`），是否接受；或改为空串/`"null"`。
 5. **保留变量优先级**：`阶段变量 > LogRecordContext > 方法参数` 是否确认；尤其参数名恰为 `result` 时 success 阶段被返回值覆盖。
 6. **Starter 自动配置注册范围**：P0 是否包含把 `ParseService`/advisor 纳入 `LogRecordProxyAutoConfiguration`（本设计认为必须，否则真实消费方不可用）；若拆到下一轮，R2 的“注解解析”只在 demo 包下可验证。
@@ -1014,6 +1116,8 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 8. **`LogRecordContext.get()`/`put` 空栈语义**：`get()` 空栈返回不可变空 Map、`put` WARN 忽略、`close` DEBUG 无操作，是否确认。
 9. **`LogRecordAspect` 类名**：保留类名作为 `MethodInterceptor`（保持 README logger 名）还是改名为 `LogRecordInterceptor` 并固定 logger 名；本设计建议保留类名。
 10. **demo 未纳入根 reactor**：是否需要 P1 把 demo 加入 `<modules>` 或在 CI 单独构建，以便 README 样例可自动验证。
+11. **P0 语法层范围（缺陷 7）**：本设计 P0 只做“无 `{` 快速路径 + Bail/EOF 校验 + 回退告警”，不修改/不重新生成 grammar；含 `{` 文本中的 `()`/`}`/`#`、函数实参内空白、花括号内空白等作为 P0 已知限制，P1 用 grammar v2 修复。若负责人要求 P0 一并修复缺陷 7 全部场景，则需把 ANTLR 生成插件/重新生成纳入 P0 范围并同步更新测试（范围与风险显著增加），请确认。
+12. **测试基线合并顺序**：测试工程师已有 102 用例基线且含 `*_knownLimitation` 断言；请确认实现分支与测试分支的合并/断言更新由谁在何时执行（见 3.4），避免 CI 因“旧行为断言”误报。
 
 ---
 
@@ -1037,3 +1141,5 @@ public String visitParam(LogTemplateParser.ParamContext ctx) {
 | A12 | 自动配置消费方 | 启动类在 `probe` 包的 Boot 应用 | `LogRecordAspect`/`ParseService` Bean 为空；`ParseFunctionFactory` 存在；`@LogRecord` 无日志 |
 | A13 | 推荐切点/拦截器方案 | 自定义 `StaticMethodMatcherPointcut` + `MethodInterceptor` + `DefaultPointcutAdvisor`，JDK/CGLIB 双配置 | `implAnnotated`、`ifaceAnnotated`、`bothAnnotated` 三类全部被代理并正确渲染；`both` 取实现类模板；JDK/CGLIB 结果一致 |
 | A14 | Map 参数 | `StandardEvaluationContext` + `#m.k` | SpEL 失败 → 整条模板回退（无 `MapAccessor`） |
+| A15 | 测试基线对齐 | 阅读 `C:/Users/hrf/orca/workspaces/simple-logger/test-eng/docs/test-report.md` | 10 个测试类 / 102 用例全绿；第 4 节 10 项缺陷已逐条映射到本设计 1.4 与 3.4；`*_knownLimitation` 断言当前缺陷行为，修复后需更新 |
+| A16 | P0 无 `{` 快速路径（设计推导，未改 master 源码运行） | `template.indexOf('{') < 0` 时直接返回 template | `"plain"`、`"100% 完成 (ok)"`、`"文本}"`、`"订单(123)"`、`"订单#123"` 原样返回且无 WARN；含 `{` 模板仍走 Bail/EOF 校验；与 A6 的现状测量不冲突（A6 为 master 现状） |
