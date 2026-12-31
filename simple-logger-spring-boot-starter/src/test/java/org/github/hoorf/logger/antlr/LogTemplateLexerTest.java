@@ -130,7 +130,8 @@ class LogTemplateLexerTest {
     }
 
     @Test
-    void singleWordPlainTextIsLexedAsIdentifier_knownLimitation() {
+    void singleWordPlainTextIsLexedAsIdentifierDueToP0Grammar() {
+        // P0 不修改 grammar：单个 ASCII 单词仍被 ID 规则识别；ParseService 会按语法错误 WARN 并回退原文本。
         assertThat(tokenTypes("plain")).containsExactly(LogTemplateLexer.ID, LogTemplateLexer.EOF);
         assertThat(tokenTextsWithoutEof("plain")).containsExactly("plain");
     }

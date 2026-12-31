@@ -1,5 +1,8 @@
 package org.github.hoorf.logger.parse;
 
+import org.github.hoorf.logger.testsupport.LogCapture;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
@@ -8,9 +11,10 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ParseFunctionFactoryTest {
+
+    private LogCapture capture;
 
     private static IParseFunction function(String name) {
         return new IParseFunction() {
@@ -59,6 +63,16 @@ class ParseFunctionFactoryTest {
         };
     }
 
+    @BeforeEach
+    void setUp() {
+        capture = new LogCapture(ParseFunctionFactory.class);
+    }
+
+    @AfterEach
+    void tearDown() {
+        capture.close();
+    }
+
     @Test
     void registersFunctionsByFunctionName() {
         ParseFunctionFactory factory = new ParseFunctionFactory(Arrays.asList(
@@ -84,10 +98,12 @@ class ParseFunctionFactoryTest {
         ParseFunctionFactory factory = new ParseFunctionFactory(Arrays.asList(
                 function(""),
                 function(null),
+                function("   "),
                 function("valid")));
 
         assertThat(factory.getFunction("")).isNull();
         assertThat(factory.getFunction(null)).isNull();
+        assertThat(factory.getFunction("   ")).isNull();
         assertThat(factory.getFunction("valid")).isNotNull();
     }
 
@@ -97,16 +113,19 @@ class ParseFunctionFactoryTest {
 
         assertThat(factory.getFunction("anything")).isNull();
         assertThat(factory.isBeforeFunction("anything")).isFalse();
+        assertThat(factory.isBeforeFunction(null)).isFalse();
     }
 
     @Test
-    void duplicateFunctionNameLastRegistrationWins() {
+    void duplicateFunctionNameLastRegistrationWinsAndLogsWarn() {
         ParseFunctionFactory factory = new ParseFunctionFactory(Arrays.asList(
                 function("dup", "first:"),
                 function("dup", "second:")));
 
         assertThat(factory.getFunction("dup")).isNotNull();
         assertThat(factory.getFunction("dup").apply("x")).isEqualTo("second:x");
+        assertThat(capture.warnMessages())
+                .anyMatch(message -> message.contains("Duplicate IParseFunction name [dup]"));
     }
 
     @Test
@@ -121,22 +140,37 @@ class ParseFunctionFactoryTest {
     }
 
     @Test
-    void emptyFunctionListConstructorDoesNotThrowButLookupThrowsNullPointerException_knownLimitation() {
+    void emptyFunctionListGivesEmptyMapAndSafeLookups() {
         assertThatCode(() -> new ParseFunctionFactory(Collections.emptyList())).doesNotThrowAnyException();
 
         ParseFunctionFactory factory = new ParseFunctionFactory(Collections.emptyList());
 
-        assertThatThrownBy(() -> factory.getFunction("any")).isInstanceOf(NullPointerException.class);
-        assertThatThrownBy(() -> factory.isBeforeFunction("any")).isInstanceOf(NullPointerException.class);
+        assertThat(factory.getFunction("any")).isNull();
+        assertThat(factory.getFunction(null)).isNull();
+        assertThat(factory.isBeforeFunction("any")).isFalse();
+        assertThat(capture.errorMessages()).isEmpty();
     }
 
     @Test
-    void nullFunctionListConstructorDoesNotThrowButLookupThrowsNullPointerException_knownLimitation() {
+    void nullFunctionListGivesEmptyMapAndSafeLookups() {
         assertThatCode(() -> new ParseFunctionFactory(null)).doesNotThrowAnyException();
 
         ParseFunctionFactory factory = new ParseFunctionFactory((List<IParseFunction>) null);
 
-        assertThatThrownBy(() -> factory.getFunction("any")).isInstanceOf(NullPointerException.class);
-        assertThatThrownBy(() -> factory.isBeforeFunction("any")).isInstanceOf(NullPointerException.class);
+        assertThat(factory.getFunction("any")).isNull();
+        assertThat(factory.getFunction(null)).isNull();
+        assertThat(factory.isBeforeFunction("any")).isFalse();
+        assertThat(capture.errorMessages()).isEmpty();
+    }
+
+    @Test
+    void nullFunctionElementIsSkipped() {
+        ParseFunctionFactory factory = new ParseFunctionFactory(Arrays.asList(
+                null,
+                function("valid")));
+
+        assertThat(factory.getFunction("valid")).isNotNull();
+        assertThat(factory.getFunction("valid").apply("x")).isEqualTo("valid:x");
+        assertThat(capture.errorMessages()).isEmpty();
     }
 }

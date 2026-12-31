@@ -129,7 +129,8 @@ class LogTemplateParserTest {
     }
 
     @Test
-    void singleWordPlainTextProducesSyntaxError_knownLimitation() {
+    void singleWordPlainTextProducesSyntaxErrorUnderP0Grammar() {
+        // P0 不修改 grammar：单个 ASCII 单词触发语法错误；ParseService 按语法错误 WARN + 回退原文本。
         ParseResult result = parse("plain");
 
         assertThat(result.syntaxErrors).isPositive();
@@ -173,7 +174,8 @@ class LogTemplateParserTest {
     }
 
     @Test
-    void silentlyDropsPlainTextAfterParenthesisToken_knownLimitation() {
+    void parserStopsAtParenthesisTokenAndLeavesUnconsumedTokens() {
+        // Parser 层保持 P0 语法不变；ParseService 通过 EOF 校验识别未消费 token 并回退整条原模板 + WARN。
         ParseResult result = parse("100% 完成 (ok)");
 
         assertThat(result.syntaxErrors).isZero();
@@ -182,7 +184,8 @@ class LogTemplateParserTest {
     }
 
     @Test
-    void silentlyIgnoresBareClosingBraceInPlainText_knownLimitation() {
+    void parserIgnoresBareClosingBraceToken() {
+        // Parser 层不消费尾随 `}`；ParseService 通过 EOF 校验回退整条原模板 + WARN。
         ParseResult result = parse("文本}");
 
         assertThat(result.syntaxErrors).isZero();
