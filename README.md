@@ -80,7 +80,7 @@ public void doSomething(){
      * @return
      */
     @PostMapping("/fireSend")
-    @LogRecord(success = "订单id->{#orderInfo.id},开始发货,发货信息->{searchSendInfo{{#orderInfo.id}}}")
+    @LogRecord(success = "订单id->{#orderInfo.id},开始发货,发货信息->{searchSendInfo({#orderInfo.id})}")
     public OrderInfo fireSend(@RequestBody OrderInfo orderInfo){
         return orderInfo;
     }
@@ -91,6 +91,35 @@ public void doSomething(){
 ```
 
 
+
++ 内置变量:返回值与异常
+
+success 模板可用 `{#result}` 引用方法返回值(方法 void 或返回 null 时该变量为 null);error 模板可用 `{#error}`(异常对象,支持 `{#error.message}` 等 SpEL 属性访问)与 `{#errorMsg}`(异常消息)。方法抛出的异常会原样重抛,不会被日志切面吞掉或包装。
+
+```java
+    @GetMapping("/create")
+    @LogRecord(before = "开始生成订单", success = "订单{#orderNo}已生成,结果:{#result}", error = "生成订单失败,原因:{#errorMsg}")
+    public String create(String orderNo) {
+        return orderNo;
+    }
+```
+
+输出
+```
+2022-01-19 15:50:05.533  INFO 45636 --- [nio-8080-exec-5] o.g.hoorf.logger.aop.LogRecordAspect     : 订单123已生成,结果:123
+```
+
++ 日志上下文变量
+
+业务代码内可通过 `LogRecordContext.put(key, value)` 存入临时变量,在当前方法(含嵌套调用中内层方法)的模板里以 `{#key}` 引用;嵌套调用时内外层上下文互不污染。
+
+```java
+    @LogRecord(success = "订单id->{#orderInfo.id},操作人->{#operator}")
+    public OrderInfo fireSend(@RequestBody OrderInfo orderInfo){
+        LogRecordContext.put("operator","张三");
+        return orderInfo;
+    }
+```
 
 #### 技术要点
 
