@@ -69,4 +69,48 @@ public class LogRecordContextTest {
         LogRecordContext.close();
         assertThat(LogRecordContext.get()).isEmpty();
     }
+
+    @Test
+    public void childThreadDoesNotSeeOrPolluteParentContext() throws Exception {
+        LogRecordContext.open();
+        LogRecordContext.put("a", "1");
+
+        final java.util.concurrent.atomic.AtomicReference<Map<String, Object>> childView = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread child = new Thread(() -> {
+            // 子线程不继承父上下文:看到空 Map,put 被忽略
+            childView.set(LogRecordContext.get());
+            LogRecordContext.put("b", "2");
+        });
+        child.start();
+        child.join();
+
+        assertThat(childView.get()).isEmpty();
+        // 子线程的 put 不污染父线程
+        assertThat(LogRecordContext.get()).containsOnlyKeys("a");
+        LogRecordContext.close();
+        assertThat(LogRecordContext.get()).isEmpty();
+    }
+
+    @Test
+    public void childThreadOpenCloseDoesNotAffectParentStack() throws Exception {
+        LogRecordContext.open();
+        LogRecordContext.put("a", "1");
+
+        Thread child = new Thread(() -> {
+            LogRecordContext.open();
+            LogRecordContext.put("b", "2");
+            LogRecordContext.close();
+            LogRecordContext.close(); // 子线程多 close 也安全
+        });
+        child.start();
+        child.join();
+
+        // 子线程 open/close 不影响父线程栈
+        assertThat(LogRecordContext.get()).containsOnlyKeys("a");
+        LogRecordContext.close();
+        assertThat(LogRecordContext.get()).isEmpty();
+        // 多余的 close 依然安全
+        assertThatCode(LogRecordContext::close).doesNotThrowAnyException();
+        assertThat(LogRecordContext.get()).isEmpty();
+    }
 }

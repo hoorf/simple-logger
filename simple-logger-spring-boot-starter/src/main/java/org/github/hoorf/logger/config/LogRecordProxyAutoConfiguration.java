@@ -5,30 +5,35 @@ import org.github.hoorf.logger.aop.LogRecordPointcut;
 import org.github.hoorf.logger.parse.IParseFunction;
 import org.github.hoorf.logger.parse.ParseFunctionFactory;
 import org.github.hoorf.logger.parse.ParseService;
+import org.springframework.aop.Advisor;
 import org.springframework.aop.support.DefaultPointcutAdvisor;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import java.util.List;
+import java.util.stream.Collectors;
 
 /**
  * simple-logger 自动配置.
  * <p>
- * 说明:ParseService 通过本配置注册(而不是组件扫描),保证只引入 starter 不扫描包路径的
- * 应用也能获得完整能力;消费者可通过定义自己的同名 Bean 覆盖.
+ * ParseService 与 logRecordAdvisor 由本配置注册(而不是依赖使用方组件扫描),
+ * 保证启动类不在 org.github.hoorf 包下的消费方也能使用 @LogRecord;
+ * 全部 Bean 加 {@code @ConditionalOnMissingBean} 退让,允许消费方覆盖;
+ * advisor 按 Bean 名称(logRecordAdvisor)退让,避免误让位于容器中其它 Advisor.
  */
-@Configuration
+@Configuration(proxyBeanMethods = false)
 public class LogRecordProxyAutoConfiguration {
 
     /**
-     * 没有任何 IParseFunction Bean 时,Spring 会注入空集合,ParseFunctionFactory 空注册也能正常工作.
+     * 没有任何 IParseFunction Bean 时注入空列表,ParseFunctionFactory 空注册也能正常工作.
      */
     @Bean
     @ConditionalOnMissingBean
-    public ParseFunctionFactory parseFunctionFactory(@Autowired(required = false) List<IParseFunction> parseFunctions) {
-        return new ParseFunctionFactory(parseFunctions);
+    public ParseFunctionFactory parseFunctionFactory(ObjectProvider<IParseFunction> parseFunctions) {
+        List<IParseFunction> functions = parseFunctions.orderedStream().collect(Collectors.toList());
+        return new ParseFunctionFactory(functions);
     }
 
     @Bean
@@ -38,8 +43,8 @@ public class LogRecordProxyAutoConfiguration {
     }
 
     @Bean
-    public DefaultPointcutAdvisor logRecordAdvisor(ParseService parseService) {
-        LogRecordPointcut pointcut = new LogRecordPointcut();
-        return new DefaultPointcutAdvisor(pointcut, new LogRecordAspect(parseService));
+    @ConditionalOnMissingBean(name = "logRecordAdvisor")
+    public Advisor logRecordAdvisor(ParseService parseService) {
+        return new DefaultPointcutAdvisor(new LogRecordPointcut(), new LogRecordAspect(parseService));
     }
 }

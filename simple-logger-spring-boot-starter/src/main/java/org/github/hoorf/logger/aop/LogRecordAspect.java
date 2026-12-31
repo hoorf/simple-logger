@@ -10,187 +10,175 @@ import org.github.hoorf.logger.parse.ParseService;
 import org.springframework.aop.support.AopUtils;
 import org.springframework.core.DefaultParameterNameDiscoverer;
 import org.springframework.core.ParameterNameDiscoverer;
-import org.springframework.core.annotation.AnnotatedElementUtils;
-import org.springframework.expression.EvaluationContext;
 import org.springframework.expression.spel.support.StandardEvaluationContext;
-import org.springframework.util.ClassUtils;
+import org.springframework.util.StringUtils;
 
 import java.lang.reflect.Method;
-import java.util.Map;
-import java.util.Set;
 
 /**
- * 方法日志记录拦截器(由 {@link org.github.hoorf.logger.config.LogRecordProxyAutoConfiguration}
- * 以 {@link org.springframework.aop.support.DefaultPointcutAdvisor} 方式接入 Spring AOP).
+ * 方法日志记录拦截器,由 {@link org.github.hoorf.logger.config.LogRecordProxyAutoConfiguration}
+ * 以 {@code DefaultPointcutAdvisor(new LogRecordPointcut(), ...)} 方式接入 Spring AOP.
  * <p>
- * 使用 Pointcut 静态匹配而不是 @annotation 切点表达式,以便支持:
+ * 支持的内置模板变量(优先级:阶段变量 &gt; LogRecordContext &gt; 方法参数):
  * <ul>
- *     <li>注解标注在实现类方法上(CGLIB/JDK 代理均可);</li>
- *     <li>注解只标注在接口方法上(JDK 动态代理场景).</li>
- * </ul>
- * 支持的内置模板变量:
- * <ul>
- *     <li>{@code #参数名}: 方法参数,参数名不可用时回退为 p0/p1/...</li>
- *     <li>{@code #result}: 方法返回值,方法 void 或返回 null 时该变量为 null</li>
- *     <li>{@code #error}: 抛出的异常对象,支持 {@code #error.message} 等属性访问</li>
- *     <li>{@code #errorMsg}: 异常消息</li>
+ *     <li>{@code #p0..#pN}: 方法实参的位置别名,始终绑定;能发现参数名时同时绑定 {@code #参数名}</li>
+ *     <li>{@code #result}: 仅 success 阶段绑定,方法返回值(void/返回 null 时为 null)</li>
+ *     <li>{@code #error}: 仅 error 阶段绑定,抛出的原始异常对象(与重抛的是同一实例),支持 {@code #error.message}</li>
+ *     <li>{@code #errorMsg}: 仅 error 阶段绑定,异常消息;消息为 null 时回退异常类简单名(匿名类回退全限定名)</li>
  *     <li>{@link LogRecordContext#put(String, Object)} 存入的自定义上下文变量</li>
  * </ul>
- * 业务异常会被原样重抛(同一实例、同类型),不会被本拦截器吞掉或包装.
+ * 业务异常(含 Error)先渲染 error 模板后以同一实例、同一类型原样重抛;
+ * 日志渲染的任何失败都不会改变业务返回值或业务异常.
  */
 @Slf4j
 public class LogRecordAspect implements MethodInterceptor {
 
-    /**
-     * DefaultParameterNameDiscoverer 组合了标准反射(-parameters 编译)、
-     * LocalVariableTable(调试信息编译)等发现器,任一不可用时仍有回退.
-     */
-    private ParameterNameDiscoverer parameterNameDiscoverer = new DefaultParameterNameDiscoverer();
-
     private final ParseService parseService;
+    private final ParameterNameDiscoverer parameterNameDiscoverer;
 
     public LogRecordAspect(ParseService parseService) {
+        this(parseService, new DefaultParameterNameDiscoverer());
+    }
+
+    /**
+     * DefaultParameterNameDiscoverer 组合了标准反射(-parameters 编译)、
+     * LocalVariableTable(调试信息编译)与 Kotlin 反射发现器,任一不可用时仍有回退;
+     * 测试可注入自定义发现器.
+     */
+    public LogRecordAspect(ParseService parseService, ParameterNameDiscoverer parameterNameDiscoverer) {
         this.parseService = parseService;
+        this.parameterNameDiscoverer = parameterNameDiscoverer;
     }
 
     @Override
     public Object invoke(MethodInvocation invocation) throws Throwable {
-        Method methodOnProxy = invocation.getMethod();
-        Class<?> targetClass = AopUtils.getTargetClass(invocation.getThis());
+        Method method = invocation.getMethod();
+        Object target = invocation.getThis();
+        Class<?> targetClass = (target != null)
+                ? AopUtils.getTargetClass(target) : method.getDeclaringClass();
 
-        LogRecord annotation = findLogRecord(methodOnProxy, targetClass);
+        LogRecord annotation = LogRecordPointcut.findAnnotation(method, targetClass);
         if (annotation == null) {
             // 切点命中但注解解析失败时,不阻断业务执行
             return invocation.proceed();
         }
-        LogRecordOperationSource operationSource = new LogRecordOperationSource(annotation);
+        LogRecordOperationSource source = new LogRecordOperationSource(annotation);
+        if (!source.hasAny()) {
+            // 三个模板全为空白:不开启上下文、不产生日志,直接执行业务
+            return invocation.proceed();
+        }
 
-        Method parameterMethod = AopUtils.getMostSpecificMethod(methodOnProxy, targetClass);
+        Method specificMethod = AopUtils.getMostSpecificMethod(method, targetClass);
+        StandardEvaluationContext context =
+                buildEvaluationContext(invocation.getArguments(), method, specificMethod);
 
         LogRecordContext.open();
         try {
-            EvaluationContext evaluationContext = buildEvaluationContext(invocation, parameterMethod);
-            if (operationSource.hasBefore()) {
-                log(operationSource.getBefore(), evaluationContext);
+            if (source.hasBefore()) {
+                safeLog(source.getBefore(), context, Phase.BEFORE, null, null);
             }
+            Object result;
             try {
-                Object result = invocation.proceed();
-                evaluationContext.setVariable("result", result);
-                if (operationSource.hasSuccess()) {
-                    log(operationSource.getAfterSuccess(), evaluationContext);
-                }
-                return result;
-            } catch (Throwable throwable) {
-                evaluationContext.setVariable("error", throwable);
-                evaluationContext.setVariable("errorMsg", throwable.getMessage());
-                if (operationSource.hasError()) {
-                    log(operationSource.getAfterError(), evaluationContext);
+                result = invocation.proceed();
+            } catch (Throwable ex) {
+                if (source.hasError()) {
+                    safeLog(source.getAfterError(), context, Phase.ERROR, null, ex);
                 }
                 // 原样重抛业务异常,保持同一实例、同一类型
-                throw throwable;
+                throw ex;
             }
+            if (source.hasSuccess()) {
+                safeLog(source.getAfterSuccess(), context, Phase.SUCCESS, result, null);
+            }
+            return result;
         } finally {
             LogRecordContext.close();
         }
     }
 
+    private enum Phase {BEFORE, SUCCESS, ERROR}
+
     /**
-     * 查找方法上的 {@link LogRecord} 注解.
-     * <p>
-     * 查找顺序:目标类实现方法 -> 传入方法本身(可能是接口方法) -> 目标类的全部接口中的同签名方法,
-     * 兼容实现类方法、接口方法(JDK 动态代理)、CGLIB 代理等场景;解析过程不会抛出异常.
-     *
-     * @param method      代理调用的方法(可能为接口方法)
-     * @param targetClass 目标类,可能为 null
-     * @return 找到的注解;找不到或解析失败时返回 null
+     * 安全渲染并输出日志:合并上下文、绑定阶段变量、渲染、输出;
+     * 渲染与输出的任何异常都不向外抛,保证日志失败不影响业务.
      */
-    public static LogRecord findLogRecord(Method method, Class<?> targetClass) {
+    private void safeLog(String template, StandardEvaluationContext context,
+                         Phase phase, Object result, Throwable error) {
+        String rendered = template;
         try {
-            if (method == null) {
+            // 1. 合并 LogRecordContext 当前帧(context 覆盖参数)
+            LogRecordContext.get().forEach(context::setVariable);
+            // 2. 绑定阶段变量(阶段变量覆盖 context 与参数)
+            if (phase == Phase.SUCCESS) {
+                context.setVariable("result", result);
+            } else if (phase == Phase.ERROR) {
+                context.setVariable("error", error);
+                context.setVariable("errorMsg", errorMessage(error));
+            }
+            // 3. 渲染(ParseService 自身保证模板问题不抛异常;此处兜底意外异常)
+            rendered = parseService.getExpression(template, context);
+        } catch (Exception e) {
+            log.warn("LogRecord render failed, fallback raw template=[{}], reason={}",
+                    template, e.toString());
+            rendered = template;
+        }
+        try {
+            log.info("{}", rendered);
+        } catch (Exception e) {
+            // 日志后端异常不得影响业务;无法再记录时直接忽略
+        }
+    }
+
+    /**
+     * 异常消息;message 为 null 时回退异常类简单名,简单名为空(匿名类等)回退全限定名.
+     */
+    private static String errorMessage(Throwable error) {
+        if (error == null) {
+            return "";
+        }
+        String msg = error.getMessage();
+        if (msg != null) {
+            return msg;
+        }
+        String simple = error.getClass().getSimpleName();
+        return simple.isEmpty() ? error.getClass().getName() : simple;
+    }
+
+    /**
+     * 构建求值上下文:位置别名 p0..pN 始终绑定;可发现的真实参数名同时绑定;任何情况下不抛异常.
+     */
+    private StandardEvaluationContext buildEvaluationContext(
+            Object[] args, Method method, Method specificMethod) {
+        StandardEvaluationContext context = new StandardEvaluationContext();
+        Object[] actualArgs = (args == null) ? new Object[0] : args;
+        // 无参方法无需参数名发现(部分发现器对无参方法会抛异常),直接返回
+        String[] names = actualArgs.length == 0 ? null : discoverQuietly(specificMethod);
+        if (actualArgs.length > 0 && isEmpty(names) && specificMethod != method) {
+            // JDK 动态代理下 specificMethod 为实现方法,method 为接口方法,依次尝试
+            names = discoverQuietly(method);
+        }
+        for (int i = 0; i < actualArgs.length; i++) {
+            context.setVariable("p" + i, actualArgs[i]);
+            if (names != null && i < names.length && StringUtils.hasText(names[i])) {
+                context.setVariable(names[i], actualArgs[i]);
+            }
+        }
+        return context;
+    }
+
+    private String[] discoverQuietly(Method m) {
+        try {
+            if (m == null) {
                 return null;
             }
-            Class<?> effectiveTargetClass = targetClass != null ? targetClass : method.getDeclaringClass();
-            // 1. 目标类实现方法(CGLIB 场景下 method 可能来自代理子类)
-            Method mostSpecificMethod = AopUtils.getMostSpecificMethod(method, effectiveTargetClass);
-            LogRecord annotation = AnnotatedElementUtils.findMergedAnnotation(mostSpecificMethod, LogRecord.class);
-            if (annotation != null) {
-                return annotation;
-            }
-            // 2. 传入方法本身(JDK 动态代理场景下可能为接口方法)
-            annotation = AnnotatedElementUtils.findMergedAnnotation(method, LogRecord.class);
-            if (annotation != null) {
-                return annotation;
-            }
-            // 3. 目标类全部接口中的同签名方法(接口上声明注解的兜底)
-            Set<Class<?>> interfaces = ClassUtils.getAllInterfacesForClassAsSet(effectiveTargetClass);
-            for (Class<?> iface : interfaces) {
-                try {
-                    Method ifaceMethod = iface.getMethod(method.getName(), method.getParameterTypes());
-                    annotation = AnnotatedElementUtils.findMergedAnnotation(ifaceMethod, LogRecord.class);
-                    if (annotation != null) {
-                        return annotation;
-                    }
-                } catch (NoSuchMethodException ignored) {
-                    // 接口未声明该方法,继续
-                }
-            }
-            return null;
-        } catch (Throwable t) {
-            log.warn("resolve @LogRecord annotation failed for method [{}], skip log record", method, t);
+            return parameterNameDiscoverer.getParameterNames(m);
+        } catch (Exception e) {
+            log.warn("Parameter name discovery failed for {}, fallback to p0..pN", m, e);
             return null;
         }
     }
 
-    /**
-     * 构建求值上下文:方法参数(参数名不可用回退 p0/p1/...)以及 LogRecordContext 变量.
-     */
-    private EvaluationContext buildEvaluationContext(MethodInvocation invocation, Method parameterMethod) {
-        EvaluationContext evaluationContext = new StandardEvaluationContext();
-        Object[] args = invocation.getArguments();
-        String[] parameterNames = discoverParameterNames(parameterMethod, args);
-        int bound = parameterNames == null ? 0 : Math.min(parameterNames.length, args.length);
-        for (int i = 0; i < bound; i++) {
-            if (parameterNames[i] == null) {
-                continue;
-            }
-            evaluationContext.setVariable(parameterNames[i], args[i]);
-        }
-        return evaluationContext;
-    }
-
-    /**
-     * 发现方法参数名;任何情况下不抛异常,不可用时返回 p0/p1/... 回退名.
-     */
-    private String[] discoverParameterNames(Method parameterMethod, Object[] args) {
-        try {
-            if (parameterMethod != null) {
-                String[] parameterNames = parameterNameDiscoverer.getParameterNames(parameterMethod);
-                if (parameterNames != null && parameterNames.length > 0) {
-                    return parameterNames;
-                }
-            }
-            return fallbackParameterNames(args);
-        } catch (Throwable t) {
-            log.warn("discover method parameter names failed for [{}], use fallback names", parameterMethod, t);
-            return fallbackParameterNames(args);
-        }
-    }
-
-    private String[] fallbackParameterNames(Object[] args) {
-        int length = args == null ? 0 : args.length;
-        String[] names = new String[length];
-        for (int i = 0; i < length; i++) {
-            names[i] = "p" + i;
-        }
-        return names;
-    }
-
-    private void log(String template, EvaluationContext evaluationContext) {
-        Map<String, Object> contextVariables = LogRecordContext.get();
-        if (contextVariables != null) {
-            contextVariables.forEach(evaluationContext::setVariable);
-        }
-        String result = parseService.getExpression(template, evaluationContext);
-        log.info("{}", result);
+    private boolean isEmpty(String[] names) {
+        return names == null || names.length == 0;
     }
 }
